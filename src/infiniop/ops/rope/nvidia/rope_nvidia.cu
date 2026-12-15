@@ -84,7 +84,11 @@ infiniStatus_t calculateRoPE(const RoPEInfo &info,
     // For 3D tensors, batch dimension is not in blockIdx
     auto dimz = info.has_batch_dim ? uint32_t(info.batch) : 1;
 
-    int nthreads = std::max(int(info.table_dim), block_size);
+    int rounded_dim = int(((info.table_dim + 63) / 64) * 64);
+    if (rounded_dim < 64) {
+        rounded_dim = 64;
+    }
+    int nthreads = std::min(block_size, rounded_dim);
     bool is_gpt_j = info.algo == infiniopRoPEAlgo_t::INFINIOP_ROPE_ALGO_GPT_J;
 
     // Calculate position ID stride for batch dimension

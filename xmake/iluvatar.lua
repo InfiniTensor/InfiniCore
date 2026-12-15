@@ -1,40 +1,6 @@
-local ILUVATAR_FLASH_ATTN_ROOT = get_config("flash-attn")
-
-local iluvatar_flash_attn_enabled = has_config("use-vendor-ops")
-    or (ILUVATAR_FLASH_ATTN_ROOT and ILUVATAR_FLASH_ATTN_ROOT ~= "")
-
-local function iluvatar_attention_so_path(iorunv)
-    if ILUVATAR_FLASH_ATTN_ROOT and ILUVATAR_FLASH_ATTN_ROOT ~= "" then
-        local candidates = os.files(path.join(
-            ILUVATAR_FLASH_ATTN_ROOT,
-            "_C.cpython-*.so"
-        ))
-        if #candidates == 0 then
-            candidates = os.files(path.join(ILUVATAR_FLASH_ATTN_ROOT, "_C*.so"))
-        end
-        if #candidates > 0 then
-            return candidates[1]
-        end
-
-        raise("Iluvatar attention extension _C.cpython-*.so was not found under: "
-            .. ILUVATAR_FLASH_ATTN_ROOT)
-    end
-
-    local detected = iorunv("python3", {
-        "-c",
-        "import glob, os, vllm_iluvatar; "
-            .. "print(next(iter(glob.glob(os.path.join(os.path.dirname(vllm_iluvatar.__file__), '_C.cpython-*.so'))), ''))",
-    }):trim()
-    if detected ~= "" and os.isfile(detected) then
-        return detected
-    end
-
-    raise("Iluvatar attention extension was not found; pass the vllm_iluvatar package directory via --flash-attn")
-end
-
-if iluvatar_flash_attn_enabled and not has_config("aten") then
-    raise("Iluvatar Flash Attention requires --aten=true")
-end
+-- Paged flash attention is a native Iluvatar kernel. It uses ATen only to
+-- view tensors, and does not link vllm_iluvatar's attention extension.
+local iluvatar_flash_attn_enabled = has_config("aten")
 
 target("infinicore_cpp_api")
     if iluvatar_flash_attn_enabled then
@@ -71,24 +37,6 @@ target("infinicore_cpp_api")
                 "-lc10",
                 "-Wl,--as-needed",
                 "-Wl,-rpath," .. torch_lib_dir,
-                {force = true}
-            )
-
-            if not iluvatar_flash_attn_enabled then
-                return
-            end
-
-            local attention_so = iluvatar_attention_so_path(os.iorunv)
-            print("Iluvatar attention extension: " .. attention_so)
-            local attention_dir = path.directory(attention_so)
-            local attention_name = path.filename(attention_so)
-            target:add(
-                "shflags",
-                "-Wl,--no-as-needed",
-                "-L" .. attention_dir,
-                "-l:" .. attention_name,
-                "-Wl,--as-needed",
-                "-Wl,-rpath," .. attention_dir,
                 {force = true}
             )
         end)
@@ -194,6 +142,8 @@ target("infiniop-iluvatar")
 
     -- set_languages("cxx17") 天数似乎不能用这个配置
     add_files("../src/infiniop/devices/nvidia/*.cu", "../src/infiniop/ops/*/nvidia/*.cu")
+    -- per_channel_quant_int8 lives under ops/quant/, one level deeper than ops/*/nvidia.
+    add_files("../src/infiniop/ops/quant/per_channel_quant_int8/nvidia/*.cu")
     -- skip gaussian_nll_loss and hinge_embedding_loss and adapt them later
     remove_files("../src/infiniop/ops/gaussian_nll_loss/nvidia/*.cu")
     remove_files("../src/infiniop/ops/hinge_embedding_loss/nvidia/*.cu")

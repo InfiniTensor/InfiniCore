@@ -2,8 +2,12 @@
 #include "infinicore/ops/mha_varlen.hpp"
 
 #include "infinicore/adaptor/aten_adaptor.hpp"
-#include "infinicore/adaptor/iluvatar_flash_attention_adaptor.hpp"
+#include "infinicore/context/context.hpp"
+
 #include <ATen/ops/scaled_dot_product_attention.h>
+#include <infiniop/ops/flash_attn.h>
+
+#include <vector>
 
 #include <stdexcept>
 
@@ -104,59 +108,65 @@ void run(void *planned_meta) {
     if (p->alibi_slopes.has_value()) {
         throw std::runtime_error("Iluvatar MHA VarLen does not support alibi_slopes");
     }
+    if (!p->block_table.has_value() || k.dim() != 4 || v.dim() != 4 || q.dim() != 3) {
+        throw std::runtime_error("Iluvatar native flash attention expects packed queries and a paged KV cache");
+    }
 
-    auto out = std::optional<at::Tensor>(out_work);
-    std::optional<const at::Tensor> k_new, v_new, q_v;
-    auto cu_q = std::optional<const at::Tensor>(cu_seqlens_q);
-    auto cu_k = std::optional<const at::Tensor>(cu_seqlens_kv);
-    std::optional<const at::Tensor> cu_k_new, seqused_q, seqused_k;
-    auto block_table = p->block_table
-                         ? std::optional<const at::Tensor>(infinicore::adaptor::to_aten_tensor(*p->block_table))
-                         : std::nullopt;
-    std::optional<const at::Tensor> kv_batch_idx, leftpad_k;
-    std::optional<const at::Tensor> rotary_cos, rotary_sin, seqlens_rotary;
-    std::optional<at::Tensor> q_descale, k_descale, v_descale;
-    std::optional<at::Tensor> scheduler_metadata;
-    std::optional<const at::Tensor> s_aux, cp_tot_seqused_k;
-
-    pyinfer::cuinfer::mha_fwd(
-        q,
-        k,
-        v,
-        k_new,
-        v_new,
-        q_v,
-        out,
-        cu_q,
-        cu_k,
-        cu_k_new,
-        seqused_q,
-        seqused_k,
-        p->max_seqlen_q,
-        p->max_seqlen_k,
-        block_table,
-        kv_batch_idx,
-        leftpad_k,
-        rotary_cos,
-        rotary_sin,
-        seqlens_rotary,
-        q_descale,
-        k_descale,
-        v_descale,
+    auto q_pages = q.contiguous();
+    auto k_pages = k.contiguous();
+    auto v_pages = v.contiguous();
+    auto out_pages = out_work.contiguous();
+    auto table = infinicore::adaptor::to_aten_tensor(*p->block_table).contiguous();
+    auto cu_q_cpu = cu_seqlens_q.to(at::kCPU).contiguous();
+    auto cu_k_cpu = cu_seqlens_kv.to(at::kCPU).contiguous();
+    if (cu_q_cpu.scalar_type() != at::kInt || cu_k_cpu.scalar_type() != at::kInt || table.scalar_type() != at::kInt) {
+        throw std::runtime_error("Iluvatar MHA VarLen expects int32 offsets and block_table");
+    }
+    const int batch = static_cast<int>(cu_q_cpu.size(0)) - 1;
+    const int total_q = static_cast<int>(q_pages.size(0));
+    const int32_t *cu_q = cu_q_cpu.data_ptr<int32_t>();
+    const int32_t *cu_k = cu_k_cpu.data_ptr<int32_t>();
+    std::vector<int32_t> req_of(static_cast<size_t>(total_q));
+    std::vector<int32_t> kv_limit(static_cast<size_t>(total_q));
+    for (int request = 0; request < batch; ++request) {
+        const int q_begin = cu_q[request];
+        const int q_end = cu_q[request + 1];
+        const int q_len = q_end - q_begin;
+        const int kv_len = cu_k[request + 1] - cu_k[request];
+        for (int local = 0; local < q_len; ++local) {
+            const int row = q_begin + local;
+            if (row < 0 || row >= total_q) {
+                throw std::runtime_error("Iluvatar MHA VarLen query offset is outside the packed queries");
+            }
+            req_of[static_cast<size_t>(row)] = request;
+            kv_limit[static_cast<size_t>(row)] = kv_len - q_len + local + 1;
+        }
+    }
+    const int dtype_bf16 = q_pages.scalar_type() == at::kBFloat16 ? 1 : 0;
+    const infiniStatus_t status = infiniopIluvatarFlashAttnPaged(
+        out_pages.data_ptr(),
+        q_pages.data_ptr(),
+        k_pages.data_ptr(),
+        v_pages.data_ptr(),
+        table.data_ptr<int32_t>(),
+        req_of.data(),
+        kv_limit.data(),
+        total_q,
+        static_cast<int>(q_pages.size(1)),
+        static_cast<int>(k_pages.size(2)),
+        static_cast<int>(q_pages.size(2)),
+        static_cast<int>(table.size(1)),
+        static_cast<int>(k_pages.size(1)),
+        static_cast<int>(k_pages.size(0)),
         p->scale,
-        true,
-        -1,
-        -1,
-        0.0f,
-        true,
-        scheduler_metadata,
-        0,
-        std::nullopt,
-        0,
-        s_aux,
-        1,
-        0,
-        cp_tot_seqused_k);
+        dtype_bf16,
+        infinicore::context::getStream());
+    if (status != INFINI_STATUS_SUCCESS) {
+        throw std::runtime_error("Iluvatar native flash attention failed");
+    }
+    if (!out_work.is_contiguous()) {
+        out_work.copy_(out_pages);
+    }
 
     if (out_need_copy_back) {
         p->out->copy_from(out_work_ic);

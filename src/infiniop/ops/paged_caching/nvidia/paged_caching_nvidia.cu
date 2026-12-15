@@ -157,9 +157,28 @@ infiniStatus_t Descriptor::calculate(
 
     cudaStream_t stream = (cudaStream_t)stream_;
 
-    // Dispatch logic based on the GPU's maximum threads per block.
-    // This allows selecting the largest, most efficient block size the hardware supports.
-    if (_opaque->internal->maxThreadsPerBlock() >= CUDA_BLOCK_SIZE_1024) {
+    const size_t max_hd = _info.head_size > _info.v_head_size ? _info.head_size : _info.v_head_size;
+    if (max_hd <= 128) {
+        launchKernel<128>(
+            _info, k_cache, v_cache, _info.dtype, k, v, slot_mapping,
+            _info.num_tokens, _info.num_kv_heads, _info.head_size, _info.v_head_size, _info.block_size,
+            _info.k_src_stride, _info.v_src_stride,
+            _info.k_src_head_stride, _info.v_src_head_stride,
+            _info.k_cache_block_stride, _info.v_cache_block_stride,
+            _info.k_cache_head_stride, _info.v_cache_head_stride,
+            _info.k_cache_slot_stride, _info.v_cache_slot_stride,
+            stream);
+    } else if (max_hd <= 256) {
+        launchKernel<256>(
+            _info, k_cache, v_cache, _info.dtype, k, v, slot_mapping,
+            _info.num_tokens, _info.num_kv_heads, _info.head_size, _info.v_head_size, _info.block_size,
+            _info.k_src_stride, _info.v_src_stride,
+            _info.k_src_head_stride, _info.v_src_head_stride,
+            _info.k_cache_block_stride, _info.v_cache_block_stride,
+            _info.k_cache_head_stride, _info.v_cache_head_stride,
+            _info.k_cache_slot_stride, _info.v_cache_slot_stride,
+            stream);
+    } else if (_opaque->internal->maxThreadsPerBlock() >= CUDA_BLOCK_SIZE_1024) {
         // Dispatch based on data type for a 1024-thread block.
         launchKernel<CUDA_BLOCK_SIZE_1024>(
             _info, k_cache, v_cache, _info.dtype, k, v, slot_mapping,

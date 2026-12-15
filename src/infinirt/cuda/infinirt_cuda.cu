@@ -390,12 +390,8 @@ infiniStatus_t streamSynchronize(infinirtStream_t stream) {
 }
 
 infiniStatus_t streamWaitEvent(infinirtStream_t stream, infinirtEvent_t event) {
-#ifdef ENABLE_ILUVATAR_API
-    return INFINI_STATUS_NOT_IMPLEMENTED;
-#else
-    CHECK_CUDART(cudaStreamWaitEvent((cudaStream_t)stream, (cudaEvent_t)event));
+    CHECK_CUDART(cudaStreamWaitEvent((cudaStream_t)stream, (cudaEvent_t)event, 0));
     return INFINI_STATUS_SUCCESS;
-#endif
 }
 
 infiniStatus_t eventCreate(infinirtEvent_t *event_ptr) {
@@ -568,3 +564,74 @@ infiniStatus_t graphLuanch(infinirtGraphExec_t graph_exec, infinirtStream_t stre
     return INFINI_STATUS_SUCCESS;
 }
 }
+
+#ifdef ENABLE_ILUVATAR_API
+#include "infinirt_iluvatar.h"
+
+extern "C" infiniStatus_t infinirtIluvatarStreamPriorityRange(int *least, int *greatest) {
+    if (least == nullptr || greatest == nullptr) {
+        return INFINI_STATUS_NULL_POINTER;
+    }
+    CHECK_CUDART(cudaDeviceGetStreamPriorityRange(least, greatest));
+    return INFINI_STATUS_SUCCESS;
+}
+
+extern "C" infiniStatus_t infinirtIluvatarStreamCreateWithPriority(infinirtStream_t *stream_ptr, int priority) {
+    if (stream_ptr == nullptr) {
+        return INFINI_STATUS_NULL_POINTER;
+    }
+    cudaStream_t stream;
+    CHECK_CUDART(cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, priority));
+    *stream_ptr = stream;
+    return INFINI_STATUS_SUCCESS;
+}
+
+extern "C" infiniStatus_t infinirtIluvatarMemcpyChunkedAsync(void *dst,
+                                                             const void *src,
+                                                             size_t size,
+                                                             infinirtMemcpyKind_t kind,
+                                                             infinirtStream_t stream,
+                                                             size_t chunk_bytes,
+                                                             infinirtEvent_t *chunk_events,
+                                                             size_t *num_chunks) {
+    if (dst == nullptr || src == nullptr) {
+        return INFINI_STATUS_NULL_POINTER;
+    }
+    if (chunk_bytes == 0) {
+        return INFINI_STATUS_BAD_PARAM;
+    }
+    const size_t chunks = size == 0 ? 0 : (size + chunk_bytes - 1) / chunk_bytes;
+    if (num_chunks != nullptr) {
+        *num_chunks = chunks;
+    }
+    auto *dst_bytes = static_cast<char *>(dst);
+    auto *src_bytes = static_cast<const char *>(src);
+    cudaMemcpyKind copy_kind = cudaMemcpyDefault;
+    switch (kind) {
+    case INFINIRT_MEMCPY_H2D:
+        copy_kind = cudaMemcpyHostToDevice;
+        break;
+    case INFINIRT_MEMCPY_D2H:
+        copy_kind = cudaMemcpyDeviceToHost;
+        break;
+    case INFINIRT_MEMCPY_D2D:
+        copy_kind = cudaMemcpyDeviceToDevice;
+        break;
+    case INFINIRT_MEMCPY_H2H:
+        copy_kind = cudaMemcpyHostToHost;
+        break;
+    default:
+        break;
+    }
+    for (size_t index = 0; index < chunks; ++index) {
+        const size_t offset = index * chunk_bytes;
+        const size_t remaining = size - offset;
+        const size_t nbytes = chunk_bytes < remaining ? chunk_bytes : remaining;
+        CHECK_CUDART(cudaMemcpyAsync(dst_bytes + offset, src_bytes + offset, nbytes, copy_kind, (cudaStream_t)stream));
+        if (chunk_events != nullptr && chunk_events[index] != nullptr) {
+            CHECK_CUDART(cudaEventRecord((cudaEvent_t)chunk_events[index], (cudaStream_t)stream));
+        }
+    }
+    return INFINI_STATUS_SUCCESS;
+}
+#endif

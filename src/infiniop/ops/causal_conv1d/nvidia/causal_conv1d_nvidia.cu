@@ -154,8 +154,8 @@ __global__ void causal_conv1d_k4_kernel(
     ptrdiff_t bias_s0) {
 
     const int request = blockIdx.x;
-    const int channel = blockIdx.y;
-    if (channel >= C || threadIdx.x != 0) {
+    const int channel = blockIdx.y * blockDim.x + threadIdx.x;
+    if (channel >= static_cast<int>(C)) {
         return;
     }
 
@@ -186,40 +186,43 @@ __global__ void causal_conv1d_k4_kernel(
     const ptrdiff_t weight_base = static_cast<ptrdiff_t>(channel) * weight_s0;
     (void)weight_s1;
 
+    // Cache 4 tap weights, optional bias, and 3-tap history window in registers.
+    const float w0 = load_as_float(weight, weight_base);
+    const float w1 = load_as_float(weight, weight_base + weight_s2);
+    const float w2 = load_as_float(weight, weight_base + 2 * weight_s2);
+    const float w3 = load_as_float(weight, weight_base + 3 * weight_s2);
+    const float b_val = has_bias ? load_as_float(bias, static_cast<ptrdiff_t>(channel) * bias_s0) : 0.0f;
+
+    float h0 = load_as_float(conv_state, state_base);
+    float h1 = load_as_float(conv_state, state_base + state_s2);
+    float h2 = load_as_float(conv_state, state_base + 2 * state_s2);
+
+    const ptrdiff_t qkv_base = static_cast<ptrdiff_t>(token_batch) * qkv_s0 + static_cast<ptrdiff_t>(token_begin) * qkv_s1 + static_cast<ptrdiff_t>(channel) * qkv_s2;
+    const ptrdiff_t out_base = static_cast<ptrdiff_t>(token_batch) * out_s0 + static_cast<ptrdiff_t>(token_begin) * out_s1 + static_cast<ptrdiff_t>(channel) * out_s2;
+
     for (int64_t t = 0; t < request_len; ++t) {
-        float acc = load_as_float(weight, weight_base) * load_history_k4(conv_state, qkv, t, token_begin, token_batch, channel, state_base, state_s2, qkv_s0, qkv_s1, qkv_s2) + load_as_float(weight, weight_base + weight_s2) * load_history_k4(conv_state, qkv, t + 1, token_begin, token_batch, channel, state_base, state_s2, qkv_s0, qkv_s1, qkv_s2) + load_as_float(weight, weight_base + 2 * weight_s2) * load_history_k4(conv_state, qkv, t + 2, token_begin, token_batch, channel, state_base, state_s2, qkv_s0, qkv_s1, qkv_s2) + load_as_float(weight, weight_base + 3 * weight_s2) * load_history_k4(conv_state, qkv, t + 3, token_begin, token_batch, channel, state_base, state_s2, qkv_s0, qkv_s1, qkv_s2);
-        if (has_bias) {
-            acc += load_as_float(bias, static_cast<ptrdiff_t>(channel) * bias_s0);
-        }
-        const ptrdiff_t out_off = static_cast<ptrdiff_t>(token_batch) * out_s0 + static_cast<ptrdiff_t>(token_begin + t) * out_s1 + static_cast<ptrdiff_t>(channel) * out_s2;
-        out[out_off] = cast_from_float<T>(acc);
+        const float x_t = load_as_float(qkv, qkv_base + static_cast<ptrdiff_t>(t) * qkv_s1);
+        const float acc = fmaf(w3, x_t, fmaf(w2, h2, fmaf(w1, h1, fmaf(w0, h0, b_val))));
+        out[out_base + static_cast<ptrdiff_t>(t) * out_s1] = cast_from_float<T>(acc);
+        h0 = h1;
+        h1 = h2;
+        h2 = x_t;
     }
 
     T *final_target = final_state_indices != nullptr ? conv_state : final_conv_state;
     ptrdiff_t final_base;
-    ptrdiff_t final_stride0;
-    ptrdiff_t final_stride1;
     ptrdiff_t final_stride2;
     if (final_state_indices != nullptr) {
         final_base = static_cast<ptrdiff_t>(write_slot) * state_s0 + static_cast<ptrdiff_t>(channel) * state_s1;
-        final_stride0 = state_s0;
-        final_stride1 = state_s1;
         final_stride2 = state_s2;
     } else {
         final_base = static_cast<ptrdiff_t>(request) * final_s0 + static_cast<ptrdiff_t>(channel) * final_s1;
-        final_stride0 = final_s0;
-        final_stride1 = final_s1;
         final_stride2 = final_s2;
     }
-    (void)final_stride0;
-    (void)final_stride1;
 
-    final_target[final_base] = cast_from_float<T>(
-        load_history_k4(conv_state, qkv, request_len, token_begin, token_batch, channel, state_base, state_s2, qkv_s0, qkv_s1, qkv_s2));
-    final_target[final_base + final_stride2] = cast_from_float<T>(
-        load_history_k4(conv_state, qkv, request_len + 1, token_begin, token_batch, channel, state_base, state_s2, qkv_s0, qkv_s1, qkv_s2));
-    final_target[final_base + 2 * final_stride2] = cast_from_float<T>(
-        load_history_k4(conv_state, qkv, request_len + 2, token_begin, token_batch, channel, state_base, state_s2, qkv_s0, qkv_s1, qkv_s2));
+    final_target[final_base] = cast_from_float<T>(h0);
+    final_target[final_base + final_stride2] = cast_from_float<T>(h1);
+    final_target[final_base + 2 * final_stride2] = cast_from_float<T>(h2);
 }
 
 template <typename T>
@@ -236,8 +239,12 @@ infiniStatus_t launch_k4(
     const void *final_state_indices,
     cudaStream_t stream) {
 
-    dim3 grid(static_cast<unsigned int>(info.request_count), static_cast<unsigned int>(info.C), 1);
-    causal_conv1d_k4_kernel<T><<<grid, 1, 0, stream>>>(
+    constexpr unsigned int kThreads = 256;
+    dim3 grid(
+        static_cast<unsigned int>(info.request_count),
+        static_cast<unsigned int>((info.C + kThreads - 1) / kThreads),
+        1);
+    causal_conv1d_k4_kernel<T><<<grid, kThreads, 0, stream>>>(
         static_cast<T *>(out),
         static_cast<T *>(conv_state),
         static_cast<T *>(final_conv_state),

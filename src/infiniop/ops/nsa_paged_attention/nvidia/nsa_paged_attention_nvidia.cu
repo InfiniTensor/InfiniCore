@@ -77,7 +77,7 @@ infiniStatus_t launchTyped(
     const NsaPagedAttentionInfo &info,
     cudaStream_t stream) {
     dim3 grid(info.num_seqs, info.num_heads);
-    dim3 block(128);
+    dim3 block(256);
     launchNsaPagedDecodeHd128<Tindex, Tdata, Tgate><<<grid, block, 0, stream>>>(
         static_cast<Tdata *>(out),
         static_cast<const Tdata *>(q),

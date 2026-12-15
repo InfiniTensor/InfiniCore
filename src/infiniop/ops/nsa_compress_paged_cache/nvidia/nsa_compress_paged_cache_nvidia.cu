@@ -59,7 +59,7 @@ infiniStatus_t launchTyped(
     cudaStream_t stream) {
     const size_t max_nsa_blocks = info.update_last_only ? 1 : (info.max_num_blocks_per_seq * info.page_block_size + info.nsa_block_size - 1) / info.nsa_block_size;
     dim3 grid(info.num_seqs, max_nsa_blocks, info.num_kv_heads);
-    dim3 block(128);
+    dim3 block(64);
     launchNsaCompressPagedCacheHd128<Tindex, Tdata><<<grid, block, 0, stream>>>(
         static_cast<Tdata *>(k_cmp),
         static_cast<Tdata *>(v_cmp),

@@ -1,7 +1,17 @@
 #include "infinicore/ops/w4a8_group_gemm.hpp"
 #include "../../utils.hpp"
 #include "../vendor_ops/vendor_ops_dispatch.hpp"
+
 #include <stdexcept>
+
+#ifdef ENABLE_ILUVATAR_API
+#include "infinicore/context/context.hpp"
+#include <infiniop/ops/w4a8_group_gemm.h>
+
+#include <cstdint>
+#include <cstring>
+#include <vector>
+#endif
 namespace infinicore::op {
 void w4a8_group_gemm_(Tensor out, const Tensor &input, const Tensor &weight, const Tensor &input_scale, const Tensor &weight_scale, const Tensor &tokens_per_experts, std::optional<Tensor> sorted_token_ids, std::optional<Tensor> bias, bool trans_weight, bool is_decode) {
     if (bias) {
@@ -58,6 +68,43 @@ void w4a8_group_gemm_(Tensor out, const Tensor &input, const Tensor &weight, con
     if (bias && ((*bias)->size(0) != e || (*bias)->size(1) != out->size(1))) {
         throw std::runtime_error("w4a8_group_gemm bias shape mismatch");
     }
+#ifdef ENABLE_ILUVATAR_API
+    if (out->device().getType() == infinicore::Device::Type::ILUVATAR) {
+        if (!trans_weight || sorted_token_ids.has_value() || bias.has_value()) {
+            throw std::runtime_error("Iluvatar w4a8_group_gemm supports contiguous TN groups without bias or sorted token ids");
+        }
+        std::vector<int32_t> counts(e);
+        if (tokens_per_experts->device().getType() == infinicore::Device::Type::CPU) {
+            std::memcpy(counts.data(), tokens_per_experts->data(), e * sizeof(int32_t));
+        } else {
+            infinicore::context::syncStream();
+            infinicore::context::memcpyD2H(counts.data(), tokens_per_experts->data(), e * sizeof(int32_t));
+        }
+        infiniopW4A8GroupGemmDescriptor_t desc = nullptr;
+        INFINICORE_CHECK_ERROR(infiniopCreateW4A8GroupGemmDescriptor(
+            infinicore::context::getInfiniopHandle(out->device()),
+            &desc,
+            out->desc(),
+            input->desc(),
+            weight->desc(),
+            input_scale->desc(),
+            weight_scale->desc()));
+        const infiniStatus_t status = infiniopW4A8GroupGemm(
+            desc,
+            out->data(),
+            input->data(),
+            weight->data(),
+            input_scale->data(),
+            weight_scale->data(),
+            counts.data(),
+            infinicore::context::getStream());
+        infiniopDestroyW4A8GroupGemmDescriptor(desc);
+        if (status != INFINI_STATUS_SUCCESS) {
+            throw std::runtime_error(std::string("infiniopW4A8GroupGemm failed: ") + infini_status_string(status));
+        }
+        return;
+    }
+#endif
     auto kernel = vendor_ops::lookup(
         vendor_ops::w4a8_group_gemm_dispatcher(),
         out->device().getType(),

@@ -1,4 +1,5 @@
 #if defined(ENABLE_ILUVATAR_VENDOR_OPS)
+#include "infinicore/ops/add_rms_norm.hpp"
 #include "../../vendor_ops/vendor_ops_dispatch.hpp"
 
 #include "infinicore/adaptor/aten_adaptor.hpp"
@@ -10,7 +11,8 @@ namespace infinicore::op::add_rms_norm_impl::iluvatar {
 
 void run(Tensor input, Tensor residual, const Tensor &weight, float epsilon) {
     if (!adaptor::iluvatar_vendor::available()) {
-        throw std::runtime_error("add_rms_norm_inplace requires the Iluvatar vendor extension");
+        infinicore::op::add_rms_norm_(input, residual, input, residual, weight, epsilon);
+        return;
     }
     auto input_at = adaptor::to_aten_tensor(input);
     auto residual_at = adaptor::to_aten_tensor(residual);

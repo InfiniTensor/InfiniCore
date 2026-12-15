@@ -1,10 +1,13 @@
 #if defined(ENABLE_ILUVATAR_FLASH_ATTN)
 #include "infinicore/ops/mha_kvcache.hpp"
 
-#include "infinicore/adaptor/iluvatar_flash_attention_adaptor.hpp"
-#include <ATen/ops/arange.h>
+#include "infinicore/adaptor/aten_adaptor.hpp"
+#include "infinicore/context/context.hpp"
+
+#include <infiniop/ops/flash_attn.h>
 
 #include <stdexcept>
+#include <vector>
 
 namespace infinicore::op::mha_kvcache_impl::flashattn {
 
@@ -52,74 +55,57 @@ void run(void *planned_meta) {
         throw std::runtime_error("Iluvatar MHA KVCache does not support alibi_slopes");
     }
 
-    std::optional<const at::Tensor> k_new, v_new, q_v;
-    std::optional<const at::Tensor> cu_seqlens_k, cu_seqlens_k_new;
-    std::optional<const at::Tensor> seqused_q;
-    auto seqused_k = std::optional<const at::Tensor>(infinicore::adaptor::to_aten_tensor(p->seqlens_k));
-    auto block_table_const = std::optional<const at::Tensor>(infinicore::adaptor::to_aten_tensor(p->block_table));
-    std::optional<const at::Tensor> kv_batch_idx, leftpad_k;
-    std::optional<const at::Tensor> rotary_cos, rotary_sin, seqlens_rotary;
-    std::optional<at::Tensor> q_descale, k_descale, v_descale;
-    std::optional<at::Tensor> scheduler_metadata;
-    std::optional<const at::Tensor> s_aux, cp_tot_seqused_k;
+    auto seqused_k = infinicore::adaptor::to_aten_tensor(p->seqlens_k);
+    auto block_table_const = infinicore::adaptor::to_aten_tensor(p->block_table);
 
-    if (q.dim() != 4 || q.size(1) != 1) {
-        throw std::runtime_error("Iluvatar MHA KVCache expects q with shape [batch, 1, heads, head_size]");
+    if (q.dim() != 4 || q.size(1) != 1 || k_cache.dim() != 4 || v_cache.dim() != 4) {
+        throw std::runtime_error("Iluvatar MHA KVCache expects q [batch, 1, heads, head_size] and paged KV");
     }
-    auto q_fwd = q.squeeze(1);
-    auto out_fwd = out_tensor.squeeze(1);
-    auto cu_seqlens_q_tensor = at::arange(q.size(0) + 1, q.options().dtype(at::kInt));
-    auto cu_seqlens_q = std::optional<const at::Tensor>(cu_seqlens_q_tensor);
+    auto q_fwd = q.squeeze(1).contiguous();
+    auto out_fwd = out_tensor.squeeze(1).contiguous();
+    auto k_pages = k_cache.contiguous();
+    auto v_pages = v_cache.contiguous();
+    auto table = block_table_const.contiguous();
+    auto seq_cpu = seqused_k.to(at::kCPU).contiguous();
+    if (seq_cpu.scalar_type() != at::kInt || table.scalar_type() != at::kInt) {
+        throw std::runtime_error("Iluvatar MHA KVCache expects int32 seqlens and block_table");
+    }
 
-    const bool use_dynamic_out = q.dim() == 4 && k_cache.dim() == 4
-                              && q.size(1) == 1 && q.size(2) > k_cache.size(2)
-                              && q.size(3) % 8 == 0;
-    auto out = use_dynamic_out ? std::optional<at::Tensor>(std::nullopt)
-                               : std::optional<at::Tensor>(out_fwd);
-    const int max_seqlen_q = q.dim() == 4 ? static_cast<int>(q.size(1)) : 1;
-    const int max_seqlen_k = static_cast<int>(block_table_const->size(1) * k_cache.size(1));
-
-    auto result = pyinfer::cuinfer::mha_fwd(
-        q_fwd,
-        k_cache,
-        v_cache,
-        k_new,
-        v_new,
-        q_v,
-        out,
-        cu_seqlens_q,
-        cu_seqlens_k,
-        cu_seqlens_k_new,
-        seqused_q,
-        seqused_k,
-        max_seqlen_q,
-        max_seqlen_k,
-        block_table_const,
-        kv_batch_idx,
-        leftpad_k,
-        rotary_cos,
-        rotary_sin,
-        seqlens_rotary,
-        q_descale,
-        k_descale,
-        v_descale,
+    const int batch = static_cast<int>(q_fwd.size(0));
+    const int num_heads = static_cast<int>(q_fwd.size(1));
+    const int head_dim = static_cast<int>(q_fwd.size(2));
+    const int num_kv_heads = static_cast<int>(k_pages.size(2));
+    std::vector<int32_t> req_of(static_cast<size_t>(batch));
+    std::vector<int32_t> kv_limit(static_cast<size_t>(batch));
+    const int32_t *seq = seq_cpu.data_ptr<int32_t>();
+    for (int row = 0; row < batch; ++row) {
+        req_of[static_cast<size_t>(row)] = row;
+        kv_limit[static_cast<size_t>(row)] = seq[row];
+    }
+    const int dtype_bf16 = q_fwd.scalar_type() == at::kBFloat16 ? 1 : 0;
+    const infiniStatus_t status = infiniopIluvatarFlashAttnPaged(
+        out_fwd.data_ptr(),
+        q_fwd.data_ptr(),
+        k_pages.data_ptr(),
+        v_pages.data_ptr(),
+        table.data_ptr<int32_t>(),
+        req_of.data(),
+        kv_limit.data(),
+        batch,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        static_cast<int>(table.size(1)),
+        static_cast<int>(k_pages.size(1)),
+        static_cast<int>(k_pages.size(0)),
         p->scale,
-        true,
-        -1,
-        -1,
-        0.0f,
-        true,
-        scheduler_metadata,
-        0,
-        std::nullopt,
-        0,
-        s_aux,
-        1,
-        0,
-        cp_tot_seqused_k);
-
-    if (use_dynamic_out) {
-        out_fwd.copy_(result[0]);
+        dtype_bf16,
+        infinicore::context::getStream());
+    if (status != INFINI_STATUS_SUCCESS) {
+        throw std::runtime_error("Iluvatar native flash attention failed");
+    }
+    if (!out_tensor.squeeze(1).is_contiguous()) {
+        out_tensor.squeeze(1).copy_(out_fwd);
     }
     if (out_need_copy_back) {
         p->out->copy_from(out_work);

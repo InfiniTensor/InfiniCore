@@ -108,7 +108,11 @@ infiniStatus_t Descriptor::calculate(void *workspace, size_t workspace_size,
     } else if (_opaque->internal->maxThreadsPerBlock() == CUDA_BLOCK_SIZE_512) {
         QUANT_WITH_BLOCK_SIZE(CUDA_BLOCK_SIZE_512)
     } else if (_opaque->internal->maxThreadsPerBlock() == CUDA_BLOCK_SIZE_4096) {
-        QUANT_WITH_BLOCK_SIZE(CUDA_BLOCK_SIZE_4096)
+        if (_info.K <= 2048) {
+            QUANT_WITH_BLOCK_SIZE(256)
+        } else {
+            QUANT_WITH_BLOCK_SIZE(CUDA_BLOCK_SIZE_512)
+        }
     } else {
         return INFINI_STATUS_DEVICE_ARCHITECTURE_NOT_SUPPORTED;
     }

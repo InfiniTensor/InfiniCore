@@ -249,3 +249,19 @@ __INFINI_C infiniStatus_t infinirtGraphExecDestroy(infinirtGraphExec_t graph_exe
 __INFINI_C infiniStatus_t infinirtGraphLuanch(infinirtGraphExec_t graph_exec, infinirtStream_t stream) {
     INFINIRT_CALL_DEVICE_API(graphLuanch, (graph_exec, stream));
 }
+
+#ifdef ENABLE_ILUVATAR_API
+#include "infinirt_iluvatar.h"
+
+// Keep the Iluvatar scheduling objects in libinfinirt.so. They live in the
+// static archive and would otherwise be dropped as unreferenced.
+extern "C" __export void *infinirt_iluvatar_sched_export(int which) {
+    if (which == 0) {
+        return reinterpret_cast<void *>(infinirtIluvatarStreamPriorityRange);
+    }
+    if (which == 1) {
+        return reinterpret_cast<void *>(infinirtIluvatarStreamCreateWithPriority);
+    }
+    return reinterpret_cast<void *>(infinirtIluvatarMemcpyChunkedAsync);
+}
+#endif

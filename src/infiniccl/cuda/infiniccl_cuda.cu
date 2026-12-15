@@ -1,12 +1,240 @@
 #include "infiniccl_cuda.h"
 
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cuda_runtime.h>
+#include <fstream>
 #include <iostream>
+#include <mutex>
 #include <nccl.h>
+#include <string>
 #include <vector>
 
 #include "../../utils.h"
+
+namespace {
+
+inline size_t getInfiniDtypeBytes(infiniDtype_t datatype) {
+    switch (datatype) {
+    case INFINI_DTYPE_F16:
+    case INFINI_DTYPE_BF16:
+        return 2;
+    case INFINI_DTYPE_F32:
+    case INFINI_DTYPE_I32:
+    case INFINI_DTYPE_U32:
+        return 4;
+    case INFINI_DTYPE_I64:
+    case INFINI_DTYPE_U64:
+        return 8;
+    default:
+        return 2;
+    }
+}
+
+struct ChunkCommTracker {
+    size_t chunk_bytes = 0;
+    std::string stats_file;
+    std::string reset_file;
+    bool enabled = false;
+
+    static constexpr size_t kRingSize = 4096;
+    struct Slot {
+        cudaEvent_t start_ev = nullptr;
+        cudaEvent_t end_ev = nullptr;
+        size_t total_bytes = 0;
+        size_t chunk_idx = 0;
+        size_t num_chunks = 0;
+        bool active = false;
+    };
+    Slot ring[kRingSize];
+    size_t head = 0;
+    size_t tail = 0;
+    bool events_init = false;
+    std::string last_ctrl_token;
+    std::vector<double> samples_ms;
+    size_t calls_since_ctrl = 0;
+    std::mutex mu;
+
+    ChunkCommTracker() {
+        const char *cb = std::getenv("INFINICCL_CHUNK_BYTES");
+        if (cb != nullptr && cb[0] != '\0') {
+            long long v = std::atoll(cb);
+            if (v > 0) {
+                chunk_bytes = static_cast<size_t>(v);
+            }
+        }
+        const char *sf = std::getenv("INFINICCL_CHUNK_STATS_FILE");
+        if (sf != nullptr && sf[0] != '\0') {
+            stats_file = sf;
+        }
+        const char *rf = std::getenv("INFINICCL_CHUNK_STATS_RESET_FILE");
+        if (rf != nullptr && rf[0] != '\0') {
+            reset_file = rf;
+        }
+        enabled = !stats_file.empty();
+    }
+
+    void ensureEvents() {
+        if (events_init) {
+            return;
+        }
+        for (size_t i = 0; i < kRingSize; ++i) {
+            cudaEventCreate(&ring[i].start_ev);
+            cudaEventCreate(&ring[i].end_ev);
+            ring[i].active = false;
+        }
+        events_init = true;
+    }
+
+    void checkControlLocked() {
+        if (reset_file.empty()) {
+            return;
+        }
+        std::ifstream ifs(reset_file);
+        if (!ifs.is_open()) {
+            return;
+        }
+        std::string token;
+        std::getline(ifs, token);
+        if (token.empty() || token == last_ctrl_token) {
+            return;
+        }
+        last_ctrl_token = token;
+        if (token.rfind("FLUSH:", 0) == 0) {
+            drainLocked(true);
+            flushLocked();
+        } else {
+            samples_ms.clear();
+            for (size_t i = 0; i < kRingSize; ++i) {
+                ring[i].active = false;
+            }
+            head = tail = 0;
+        }
+    }
+
+    void drainLocked(bool force_sync) {
+        while (head != tail) {
+            Slot &s = ring[head % kRingSize];
+            if (!s.active) {
+                ++head;
+                continue;
+            }
+            cudaError_t q = force_sync ? cudaEventSynchronize(s.end_ev)
+                                       : cudaEventQuery(s.end_ev);
+            if (q == cudaSuccess) {
+                float ms = 0.0f;
+                if (cudaEventElapsedTime(&ms, s.start_ev, s.end_ev) == cudaSuccess &&
+                    ms >= 0.0f) {
+                    samples_ms.push_back(static_cast<double>(ms));
+                }
+                s.active = false;
+                ++head;
+            } else {
+                break;
+            }
+        }
+    }
+
+    void flushLocked() {
+        if (stats_file.empty()) {
+            return;
+        }
+        std::vector<double> sorted = samples_ms;
+        std::sort(sorted.begin(), sorted.end());
+        size_t n = sorted.size();
+        double min_v = n ? sorted.front() : 0.0;
+        double max_v = n ? sorted.back() : 0.0;
+        double p50_v = n ? sorted[static_cast<size_t>(0.50 * (n - 1))] : 0.0;
+        double p95_v = n ? sorted[static_cast<size_t>(0.95 * (n - 1))] : 0.0;
+        double p99_v = n ? sorted[static_cast<size_t>(0.99 * (n - 1))] : 0.0;
+        double sum_v = 0.0;
+        for (double x : sorted) {
+            sum_v += x;
+        }
+        double avg_v = n ? (sum_v / static_cast<double>(n)) : 0.0;
+
+        std::string tmp = stats_file + ".tmp";
+        std::ofstream ofs(tmp, std::ios::trunc);
+        if (ofs.is_open()) {
+            ofs << "{\n"
+                << "  \"count\": " << n << ",\n"
+                << "  \"chunk_bytes\": " << chunk_bytes << ",\n"
+                << "  \"min_ms\": " << min_v << ",\n"
+                << "  \"p50_ms\": " << p50_v << ",\n"
+                << "  \"p95_ms\": " << p95_v << ",\n"
+                << "  \"p99_ms\": " << p99_v << ",\n"
+                << "  \"max_ms\": " << max_v << ",\n"
+                << "  \"avg_ms\": " << avg_v << ",\n"
+                << "  \"top5_ms\": [";
+            size_t k = std::min<size_t>(5, n);
+            for (size_t i = 0; i < k; ++i) {
+                if (i > 0) ofs << ", ";
+                ofs << sorted[n - 1 - i];
+            }
+            ofs << "]\n"
+                << "}\n";
+            ofs.close();
+            std::rename(tmp.c_str(), stats_file.c_str());
+        }
+    }
+
+    void pollControl() {
+        std::lock_guard<std::mutex> lock(mu);
+        if (++calls_since_ctrl >= 64) {
+            calls_since_ctrl = 0;
+            ensureEvents();
+            checkControlLocked();
+            drainLocked(false);
+        }
+    }
+
+    bool beginChunk(cudaStream_t stream, size_t &slot_idx,
+                    size_t total_bytes, size_t chunk_idx, size_t num_chunks) {
+        std::lock_guard<std::mutex> lock(mu);
+        ensureEvents();
+        if (tail - head >= kRingSize - 1) {
+            drainLocked(false);
+            if (tail - head >= kRingSize - 1) {
+                return false;
+            }
+        }
+        slot_idx = tail % kRingSize;
+        ++tail;
+        ring[slot_idx].total_bytes = total_bytes;
+        ring[slot_idx].chunk_idx = chunk_idx;
+        ring[slot_idx].num_chunks = num_chunks;
+        ring[slot_idx].active = true;
+        cudaEventRecord(ring[slot_idx].start_ev, stream);
+        return true;
+    }
+
+    void endChunk(cudaStream_t stream, size_t slot_idx) {
+        std::lock_guard<std::mutex> lock(mu);
+        if (!events_init || !ring[slot_idx].active) {
+            return;
+        }
+        cudaEventRecord(ring[slot_idx].end_ev, stream);
+    }
+
+    ~ChunkCommTracker() {
+        if (enabled && events_init) {
+            std::lock_guard<std::mutex> lock(mu);
+            drainLocked(true);
+            flushLocked();
+        }
+    }
+};
+
+ChunkCommTracker &getChunkTracker() {
+    static ChunkCommTracker tracker;
+    return tracker;
+}
+
+} // namespace
 
 #define CHECK_NCCL(API__) CHECK_INTERNAL(API__, ncclSuccess)
 
@@ -147,8 +375,68 @@ infiniStatus_t allReduce(
                 INFINI_DTYPE_BF16, INFINI_DTYPE_I32, INFINI_DTYPE_I64,
                 INFINI_DTYPE_U32, INFINI_DTYPE_U64);
 
-    CHECK_NCCL(ncclAllReduce(sendbuf, recvbuf, count, getNcclDtype(datatype),
-                             getNcclRedOp(op), getNcclComm(comm), getCudaStream(stream)));
+    cudaStream_t cuda_stream = getCudaStream(stream);
+    ncclDataType_t nccl_dtype = getNcclDtype(datatype);
+    ncclRedOp_t nccl_op = getNcclRedOp(op);
+    ncclComm_t nccl_comm = getNcclComm(comm);
+
+    auto &tracker = getChunkTracker();
+    const size_t elem_bytes = getInfiniDtypeBytes(datatype);
+    const size_t total_bytes = count * elem_bytes;
+    const size_t chunk_elems =
+        (tracker.chunk_bytes > 0 && total_bytes > tracker.chunk_bytes)
+            ? std::max<size_t>(1, tracker.chunk_bytes / elem_bytes)
+            : count;
+
+    bool record_stats = false;
+    if (tracker.enabled && comm != nullptr && comm->rank == 0) {
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(cuda_stream, &cap_status) == cudaSuccess &&
+            cap_status == cudaStreamCaptureStatusNone) {
+            record_stats = true;
+        }
+    }
+
+    if (chunk_elems >= count && !record_stats) {
+        CHECK_NCCL(ncclAllReduce(sendbuf, recvbuf, count, nccl_dtype,
+                                 nccl_op, nccl_comm, cuda_stream));
+        return INFINI_STATUS_SUCCESS;
+    }
+
+    if (record_stats) {
+        tracker.pollControl();
+    }
+
+    auto *src = static_cast<char *>(sendbuf);
+    auto *dst = static_cast<char *>(recvbuf);
+    size_t offset = 0;
+    const size_t num_chunks = (count + chunk_elems - 1) / chunk_elems;
+    size_t chunk_idx = 0;
+    while (offset < count) {
+        const size_t this_cnt = std::min(chunk_elems, count - offset);
+        size_t slot_idx = 0;
+        bool slot_ok = false;
+        // Measure pipelined chunk completion status delay (chunks >= 1) after
+        // chunk 0 aligns all TP ranks into the collective, so upstream compute
+        // arrival skew does not pollute per-chunk communication completion latency.
+        const bool track_this_chunk = record_stats && num_chunks >= 2 && chunk_idx >= 1;
+        if (track_this_chunk) {
+            slot_ok = tracker.beginChunk(cuda_stream, slot_idx, total_bytes, chunk_idx, num_chunks);
+        }
+        CHECK_NCCL(ncclAllReduce(
+            src + offset * elem_bytes,
+            dst + offset * elem_bytes,
+            this_cnt,
+            nccl_dtype,
+            nccl_op,
+            nccl_comm,
+            cuda_stream));
+        if (slot_ok) {
+            tracker.endChunk(cuda_stream, slot_idx);
+        }
+        offset += this_cnt;
+        ++chunk_idx;
+    }
 
     return INFINI_STATUS_SUCCESS;
 }
