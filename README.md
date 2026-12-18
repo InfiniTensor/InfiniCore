@@ -112,9 +112,10 @@ The following table summarizes backend availability across the current InfiniCor
 | **Hygon DCU**         |    ✅    |    ✅    |     ✅    |
 | **Moore Threads GPU** |    ✅    |    ✅    |     ✅    |
 | **Cambricon MLU**     |    ✅    |    ✅    |     ✅    |
-| **T-Head PPU**        |    ✅    |    ✅    |     —     |
-| **Huawei Ascend NPU** |    ✅    |    ✅    |     —     |
+| **T-Head PPU**        |    ✅    |    ✅    |     ✅    |
+| **Huawei Ascend NPU** |    ✅    |    ✅    |     ✅    |
 | **Mars**              |    ✅    |    ✅    |     —     |
+| **Kunlun XPU**        |    ✅    |    ✅    |     —     |
 
 > [!NOTE]
 > The table represents backend availability in the current component revisions. Backend availability does **not** imply identical operator, runtime, or collective coverage on every platform.
@@ -139,7 +140,10 @@ Different platforms use their corresponding native SDKs and toolchains. Examples
 | Hygon         | DTK                     |
 | Moore Threads | MUSA                    |
 | Cambricon     | Neuware                 |
+| T-Head        | T-Head PPU CUDA SDK     |
 | Huawei Ascend | CANN                    |
+| Mars          | HPCC                    |
+| Kunlun        | XRE and XTDK            |
 
 Platform-specific SDK versions and environment requirements are documented in the corresponding component repositories.
 
@@ -205,6 +209,8 @@ WITH_THEAD
 WITH_MOORE
 WITH_CAMBRICON
 WITH_ASCEND
+WITH_MARS
+WITH_KUNLUN
 ```
 
 See the [InfiniRT documentation](https://github.com/InfiniTensor/InfiniRT) for backend-specific configuration.
