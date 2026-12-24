@@ -6,6 +6,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <type_traits>
+#if defined(ENABLE_ILUVATAR_API)
+#include <dlfcn.h>
+#endif
 
 #include "../../../devices/nvidia/nvidia_common.cuh"
 #include "../../../devices/nvidia/nvidia_kernel_common.cuh"
@@ -1631,6 +1634,346 @@ infiniStatus_t Descriptor::create(
     return INFINI_STATUS_SUCCESS;
 }
 
+#if defined(ENABLE_ILUVATAR_API)
+namespace {
+
+struct CuinferFmhaFwdArgs {
+    int batch;
+    int max_seqlen_q;
+    int max_seqlen_k;
+    bool is_causal;
+    float scaling;
+    int window_size_left;
+    int window_size_right;
+    float softcap;
+    bool is_persistent;
+    int alibi_mode; // CUINFER_FATTN_ALIBI_MODE_NONE = -1
+};
+
+struct CuinferFmhaApi {
+    using CreateFn = int (*)(void **);
+    using DestroyFn = int (*)(void *);
+    using SetStreamFn = int (*)(void *, cudaStream_t);
+    using CreateTdFn = int (*)(void **);
+    using DestroyTdFn = int (*)(void *);
+    using SetTdNdFn = int (*)(void *, int, int, const int *, const int *);
+    using FwdFn = int (*)(
+        void *, void *, const void *, void *, const void *, void *, const void *,
+        void *, const void *, void *, const void *, void *, const void *,
+        void *, const void *, void *, void *, CuinferFmhaFwdArgs);
+
+    void *lib = nullptr;
+    CreateFn create = nullptr;
+    DestroyFn destroy = nullptr;
+    SetStreamFn set_stream = nullptr;
+    CreateTdFn create_td = nullptr;
+    DestroyTdFn destroy_td = nullptr;
+    SetTdNdFn set_td_nd = nullptr;
+    FwdFn fwd = nullptr;
+    bool ready = false;
+
+    CuinferFmhaApi() {
+        const char *paths[] = {
+            "/usr/local/corex/lib64/libcuinfer.so",
+            "libcuinfer.so",
+            "libcuinfer.so.7",
+        };
+        for (const char *p : paths) {
+            lib = dlopen(p, RTLD_LAZY | RTLD_LOCAL);
+            if (lib) {
+                break;
+            }
+        }
+        if (!lib) {
+            return;
+        }
+        create = reinterpret_cast<CreateFn>(dlsym(lib, "cuinferCreate"));
+        destroy = reinterpret_cast<DestroyFn>(dlsym(lib, "cuinferDestroy"));
+        set_stream = reinterpret_cast<SetStreamFn>(dlsym(lib, "cuinferSetStream"));
+        create_td = reinterpret_cast<CreateTdFn>(dlsym(lib, "cuinferCreateTensorDescriptor"));
+        destroy_td = reinterpret_cast<DestroyTdFn>(dlsym(lib, "cuinferDestroyTensorDescriptor"));
+        set_td_nd = reinterpret_cast<SetTdNdFn>(dlsym(lib, "cuinferSetTensorNdDescriptor"));
+        fwd = reinterpret_cast<FwdFn>(dlsym(lib, "cuinferFmhaFwdFunc"));
+        ready = (create && destroy && set_stream && create_td && destroy_td && set_td_nd && fwd);
+    }
+};
+
+inline const CuinferFmhaApi &get_cuinfer_fmha_api() {
+    static CuinferFmhaApi api;
+    return api;
+}
+
+template <typename Tindex>
+__global__ void prepare_cuinfer_fmha_meta_kernel(
+    int32_t *__restrict__ cu_q_i32,
+    int32_t *__restrict__ cu_k_i32,
+    int32_t *__restrict__ bt_i32,
+    const Tindex *__restrict__ cu_q_in,
+    const Tindex *__restrict__ total_kv_lens,
+    const Tindex *__restrict__ bt_in,
+    int num_seqs,
+    int max_blocks,
+    ptrdiff_t bt_batch_stride,
+    bool copy_bt) {
+    if (threadIdx.x == 0) {
+        int32_t acc = 0;
+        cu_k_i32[0] = 0;
+        for (int s = 0; s < num_seqs; ++s) {
+            cu_q_i32[s] = static_cast<int32_t>(cu_q_in[s]);
+            acc += static_cast<int32_t>(total_kv_lens[s]);
+            cu_k_i32[s + 1] = acc;
+        }
+        cu_q_i32[num_seqs] = static_cast<int32_t>(cu_q_in[num_seqs]);
+    }
+    if (copy_bt) {
+        const int total = num_seqs * max_blocks;
+        for (int idx = static_cast<int>(threadIdx.x); idx < total; idx += static_cast<int>(blockDim.x)) {
+            const int s = idx / max_blocks;
+            const int b = idx % max_blocks;
+            bt_i32[idx] = static_cast<int32_t>(bt_in[static_cast<size_t>(s) * bt_batch_stride + b]);
+        }
+    }
+}
+
+struct ThreadCuinferFmhaCtx {
+    static constexpr int kMaxDevs = 32;
+    void *handles[kMaxDevs] = {nullptr};
+    cudaStream_t streams[kMaxDevs] = {nullptr};
+    void *tds[kMaxDevs][7] = {{nullptr}}; // q, k, v, qlen, klen, bt, o
+    void *scratch[kMaxDevs] = {nullptr};
+    size_t scratch_bytes[kMaxDevs] = {0};
+
+    ~ThreadCuinferFmhaCtx() {
+        const auto &api = get_cuinfer_fmha_api();
+        for (int d = 0; d < kMaxDevs; ++d) {
+            if (scratch[d]) {
+                cudaFree(scratch[d]);
+                scratch[d] = nullptr;
+            }
+            if (api.ready) {
+                for (int j = 0; j < 7; ++j) {
+                    if (tds[d][j]) {
+                        api.destroy_td(tds[d][j]);
+                        tds[d][j] = nullptr;
+                    }
+                }
+                if (handles[d]) {
+                    api.destroy(handles[d]);
+                    handles[d] = nullptr;
+                }
+            }
+        }
+    }
+
+    bool ensure(int dev, cudaStream_t stream, size_t need_bytes) {
+        if (dev < 0 || dev >= kMaxDevs) {
+            return false;
+        }
+        const auto &api = get_cuinfer_fmha_api();
+        if (!api.ready) {
+            return false;
+        }
+        if (!handles[dev]) {
+            if (api.create(&handles[dev]) != 0 || !handles[dev]) {
+                handles[dev] = nullptr;
+                return false;
+            }
+            for (int j = 0; j < 7; ++j) {
+                if (api.create_td(&tds[dev][j]) != 0 || !tds[dev][j]) {
+                    return false;
+                }
+            }
+            streams[dev] = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(~0ULL));
+        }
+        if (streams[dev] != stream) {
+            if (api.set_stream(handles[dev], stream) != 0) {
+                return false;
+            }
+            streams[dev] = stream;
+        }
+        if (need_bytes > scratch_bytes[dev]) {
+            if (scratch[dev]) {
+                cudaFree(scratch[dev]);
+                scratch[dev] = nullptr;
+                scratch_bytes[dev] = 0;
+            }
+            const size_t alloc_bytes = (need_bytes + 4095) & ~static_cast<size_t>(4095);
+            if (cudaMalloc(&scratch[dev], alloc_bytes) != cudaSuccess) {
+                scratch[dev] = nullptr;
+                scratch_bytes[dev] = 0;
+                return false;
+            }
+            scratch_bytes[dev] = alloc_bytes;
+        }
+        return true;
+    }
+};
+
+inline bool try_launch_iluvatar_cuinfer_prefill(
+    const PagedAttentionPrefillInfo &info,
+    void *out,
+    const void *q,
+    const void *k_cache,
+    const void *v_cache,
+    const void *block_tables,
+    const void *total_kv_lens,
+    const void *cu_seqlens_q,
+    const float *alibi_slopes,
+    cudaStream_t stream) {
+    if (const char *env = std::getenv("INFINIOP_ILUVATAR_CUINFER_PREFILL")) {
+        if (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0) {
+            return false;
+        }
+    }
+    if (std::getenv("INFINIOP_FLASH_PREFILL_KERNEL") != nullptr) {
+        return false;
+    }
+    if (alibi_slopes != nullptr) {
+        return false;
+    }
+    if (info.dtype != INFINI_DTYPE_BF16 && info.dtype != INFINI_DTYPE_F16) {
+        return false;
+    }
+    if (info.head_size != info.value_size || (info.head_size != 64 && info.head_size != 128)) {
+        return false;
+    }
+    if (info.num_seqs == 0 || info.total_q_tokens == 0 || info.num_blocks == 0 || info.max_num_blocks_per_seq == 0) {
+        return false;
+    }
+    const ptrdiff_t hd = static_cast<ptrdiff_t>(info.head_size);
+    if (info.q_head_stride != hd || info.o_head_stride != hd
+        || info.k_row_stride != hd || info.v_row_stride != hd
+        || info.q_stride < hd || info.o_stride < hd
+        || info.k_head_stride < hd || info.v_head_stride < hd
+        || info.k_batch_stride < hd || info.v_batch_stride < hd) {
+        return false;
+    }
+
+    const auto &api = get_cuinfer_fmha_api();
+    if (!api.ready) {
+        return false;
+    }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        return false;
+    }
+
+    const int B = static_cast<int>(info.num_seqs);
+    const int Tq = static_cast<int>(info.total_q_tokens);
+    const int Hq = static_cast<int>(info.num_heads);
+    const int Hkv = static_cast<int>(info.num_kv_heads);
+    const int D = static_cast<int>(info.head_size);
+    const int NB = static_cast<int>(info.num_blocks);
+    const int BS = static_cast<int>(info.page_block_size);
+    const int MB = static_cast<int>(info.max_num_blocks_per_seq);
+    const int max_sq = Tq;
+    const int max_sk = MB * BS;
+    const int cdt = (info.dtype == INFINI_DTYPE_BF16) ? 9 : 2; // CUINFER_DATA_BFLOAT16=9, CUINFER_DATA_HALF=2
+    constexpr int kInt32 = 4;                                  // CUINFER_DATA_INT32=4
+
+    const bool need_bt_copy = (info.index_dtype != INFINI_DTYPE_I32)
+        || (info.block_table_batch_stride != static_cast<ptrdiff_t>(info.max_num_blocks_per_seq));
+    const size_t meta_ints = static_cast<size_t>(2 * (B + 1) + (need_bt_copy ? (B * MB) : 0));
+    const size_t meta_bytes = ((meta_ints * sizeof(int32_t)) + 255) & ~static_cast<size_t>(255);
+
+    thread_local ThreadCuinferFmhaCtx tls_ctx;
+    if (!tls_ctx.ensure(dev, stream, meta_bytes)) {
+        return false;
+    }
+
+    void **td = tls_ctx.tds[dev];
+    const int q_dims[3] = {Tq, Hq, D};
+    const int q_st[3] = {static_cast<int>(info.q_stride), static_cast<int>(info.q_head_stride), 1};
+    const int o_st[3] = {static_cast<int>(info.o_stride), static_cast<int>(info.o_head_stride), 1};
+    const int kv_dims[4] = {NB, Hkv, BS, D};
+    const int k_st[4] = {
+        static_cast<int>(info.k_batch_stride),
+        static_cast<int>(info.k_head_stride),
+        static_cast<int>(info.k_row_stride),
+        1,
+    };
+    const int v_st[4] = {
+        static_cast<int>(info.v_batch_stride),
+        static_cast<int>(info.v_head_stride),
+        static_cast<int>(info.v_row_stride),
+        1,
+    };
+    const int seq_dims[1] = {B + 1};
+    const int seq_st[1] = {1};
+    const int bt_dims[2] = {B, MB};
+    const int bt_st[2] = {MB, 1};
+
+    if (api.set_td_nd(td[0], cdt, 3, q_dims, q_st) != 0
+        || api.set_td_nd(td[1], cdt, 4, kv_dims, k_st) != 0
+        || api.set_td_nd(td[2], cdt, 4, kv_dims, v_st) != 0
+        || api.set_td_nd(td[3], kInt32, 1, seq_dims, seq_st) != 0
+        || api.set_td_nd(td[4], kInt32, 1, seq_dims, seq_st) != 0
+        || api.set_td_nd(td[5], kInt32, 2, bt_dims, bt_st) != 0
+        || api.set_td_nd(td[6], cdt, 3, q_dims, o_st) != 0) {
+        return false;
+    }
+
+    auto *base = static_cast<uint8_t *>(tls_ctx.scratch[dev]);
+    auto *cu_q_i32 = reinterpret_cast<int32_t *>(base);
+    auto *cu_k_i32 = cu_q_i32 + (B + 1);
+    int32_t *bt_i32 = need_bt_copy ? (cu_k_i32 + (B + 1)) : nullptr;
+
+    const int threads = need_bt_copy ? 256 : 32;
+    if (info.index_dtype == INFINI_DTYPE_I64) {
+        prepare_cuinfer_fmha_meta_kernel<int64_t><<<1, threads, 0, stream>>>(
+            cu_q_i32, cu_k_i32, bt_i32,
+            static_cast<const int64_t *>(cu_seqlens_q),
+            static_cast<const int64_t *>(total_kv_lens),
+            static_cast<const int64_t *>(block_tables),
+            B, MB, info.block_table_batch_stride, need_bt_copy);
+    } else if (info.index_dtype == INFINI_DTYPE_I32) {
+        prepare_cuinfer_fmha_meta_kernel<int32_t><<<1, threads, 0, stream>>>(
+            cu_q_i32, cu_k_i32, bt_i32,
+            static_cast<const int32_t *>(cu_seqlens_q),
+            static_cast<const int32_t *>(total_kv_lens),
+            static_cast<const int32_t *>(block_tables),
+            B, MB, info.block_table_batch_stride, need_bt_copy);
+    } else if (info.index_dtype == INFINI_DTYPE_U32) {
+        prepare_cuinfer_fmha_meta_kernel<uint32_t><<<1, threads, 0, stream>>>(
+            cu_q_i32, cu_k_i32, bt_i32,
+            static_cast<const uint32_t *>(cu_seqlens_q),
+            static_cast<const uint32_t *>(total_kv_lens),
+            static_cast<const uint32_t *>(block_tables),
+            B, MB, info.block_table_batch_stride, need_bt_copy);
+    } else {
+        return false;
+    }
+
+    CuinferFmhaFwdArgs args{};
+    args.batch = B;
+    args.max_seqlen_q = max_sq;
+    args.max_seqlen_k = max_sk;
+    args.is_causal = true;
+    args.scaling = info.scale;
+    args.window_size_left = -1;
+    args.window_size_right = -1;
+    args.softcap = 0.0f;
+    args.is_persistent = false;
+    args.alibi_mode = -1; // CUINFER_FATTN_ALIBI_MODE_NONE
+
+    const void *bt_arg = need_bt_copy ? static_cast<const void *>(bt_i32) : block_tables;
+    const int rc = api.fwd(
+        tls_ctx.handles[dev],
+        td[0], q,
+        td[1], k_cache,
+        td[2], v_cache,
+        td[3], cu_q_i32,
+        td[4], cu_k_i32,
+        td[5], bt_arg,
+        nullptr, nullptr,
+        td[6], out,
+        args);
+    return rc == 0;
+}
+
+} // namespace
+#endif
+
 infiniStatus_t Descriptor::calculate(
     void *workspace, size_t workspace_size,
     void *out, const void *q, const void *k_cache, const void *v_cache,
@@ -1644,6 +1987,14 @@ infiniStatus_t Descriptor::calculate(
     const float *alibi_ptr = (alibi_slopes == nullptr) ? nullptr : static_cast<const float *>(alibi_slopes);
     const void *total_kv_lens_ptr = total_kv_lens;
     const void *cu_seqlens_q_ptr = cum_seqlens_q;
+
+#if defined(ENABLE_ILUVATAR_API)
+    if (try_launch_iluvatar_cuinfer_prefill(
+            _info, out, q, k_cache, v_cache,
+            block_tables, total_kv_lens_ptr, cu_seqlens_q_ptr, alibi_ptr, stream)) {
+        return INFINI_STATUS_SUCCESS;
+    }
+#endif
 
     bool use_splitkv = false;
     if (const char *env = std::getenv("INFINIOP_FLASH_PREFILL_SPLITKV")) {

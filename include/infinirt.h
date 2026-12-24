@@ -131,4 +131,6 @@ __INFINI_C __export infiniStatus_t infinirtGraphInstantiate(
 __INFINI_C __export infiniStatus_t infinirtGraphExecDestroy(infinirtGraphExec_t graph_exec);
 __INFINI_C __export infiniStatus_t infinirtGraphLuanch(infinirtGraphExec_t graph_exec, infinirtStream_t stream);
 
+#include "infinirt_prof.h"
+
 #endif // __INFINIRT_API_H__

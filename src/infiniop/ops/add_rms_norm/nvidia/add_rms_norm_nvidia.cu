@@ -7,6 +7,7 @@
 #include "../../../reduce/cuda/reduce.cuh"
 
 #include "../cuda/kernel.cuh"
+#include "infinirt.h"
 
 template <unsigned int BLOCK_SIZE, typename Tcompute, typename Tdata, typename Tweight>
 INFINIOP_CUDA_KERNEL add_rmsnormKernel(
@@ -141,6 +142,17 @@ infiniStatus_t Descriptor::calculate(
     uint32_t batch_size = static_cast<uint32_t>(_info.shape[0]);
     size_t nhead = _info.shape.size() > 2 ? _info.shape[1] : 1;
     auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+
+    if (infinirt_prof::is_active()) {
+        int dev_id = 0;
+        if (infinirtGetDevice(nullptr, &dev_id) == INFINI_STATUS_SUCCESS && dev_id == 0) {
+            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(cuda_stream, &cap_status) == cudaSuccess &&
+                cap_status == cudaStreamCaptureStatusNone) {
+                infinirtSpecProfOnNextOpStart(0, static_cast<infinirtStream_t>(stream));
+            }
+        }
+    }
 
     // launch kernel with different block sizes
     if (_opaque->internal->maxThreadsPerBlock() == CUDA_BLOCK_SIZE_512) {

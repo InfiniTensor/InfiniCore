@@ -119,4 +119,12 @@ __INFINI_C __export infiniStatus_t infinicclReduceScatterV(
     infinicclComm_t comm,
     infinirtStream_t stream);
 
+__INFINI_C __export infiniStatus_t infinicclAllToAll(
+    const void *sendbuf,
+    void *recvbuf,
+    size_t count,
+    infiniDtype_t datatype,
+    infinicclComm_t comm,
+    infinirtStream_t stream);
+
 #endif

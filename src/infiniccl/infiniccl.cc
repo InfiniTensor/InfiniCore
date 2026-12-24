@@ -469,3 +469,32 @@ __INFINI_C infiniStatus_t infinicclReduceScatterV(
 
 #undef REDUCE_SCATTER_V
 }
+
+__INFINI_C infiniStatus_t infinicclAllToAll(
+    const void *sendbuf,
+    void *recvbuf,
+    size_t count,
+    infiniDtype_t datatype,
+    infinicclComm_t comm,
+    infinirtStream_t stream) {
+
+    if (comm == nullptr) {
+        return INFINI_STATUS_NULL_POINTER;
+    }
+
+#define ALL_TO_ALL(CASE_, NAMESPACE_) \
+    case CASE_:                       \
+        return infiniccl::NAMESPACE_::allToAll(sendbuf, recvbuf, count, datatype, comm, stream)
+
+    switch (comm->device_type) {
+        ALL_TO_ALL(INFINI_DEVICE_NVIDIA, cuda);
+        ALL_TO_ALL(INFINI_DEVICE_ILUVATAR, cuda);
+        ALL_TO_ALL(INFINI_DEVICE_QY, cuda);
+        ALL_TO_ALL(INFINI_DEVICE_HYGON, cuda);
+        ALL_TO_ALL(INFINI_DEVICE_ALI, cuda);
+    default:
+        return INFINI_STATUS_DEVICE_TYPE_NOT_SUPPORTED;
+    }
+
+#undef ALL_TO_ALL
+}

@@ -4,6 +4,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <infinirt.h>
+#ifdef ENABLE_ILUVATAR_API
+#include <infinirt_iluvatar.h>
+#endif
 #include <vector>
 
 namespace infinicore::op::distributed {
@@ -18,6 +21,13 @@ struct CommGenTimer {
     infiniDevice_t dev_kind{};
     int dev_id = 0;
     infinirtStream_t aux = nullptr;
+#ifdef ENABLE_ILUVATAR_API
+    infinirtIluvatarCommSignal_t comm_sig = nullptr;
+    bool use_hw_signal = []() {
+        const char *v = std::getenv("INFINI_COMM_SIGNAL_HW");
+        return !(v != nullptr && v[0] == '0');
+    }();
+#endif
     static constexpr int kSamples = 8;
     struct Sample {
         int bucket = 0;
@@ -38,10 +48,30 @@ struct CommGenTimer {
         }
         inited = true;
         infinirtGetDevice(&dev_kind, &dev_id);
+#ifdef ENABLE_ILUVATAR_API
+        int least = 0, greatest = 0;
+        if (dev_kind == INFINI_DEVICE_ILUVATAR
+            && infinirtIluvatarStreamPriorityRange(&least, &greatest) == INFINI_STATUS_SUCCESS
+            && infinirtIluvatarStreamCreateWithPriority(&aux, greatest) == INFINI_STATUS_SUCCESS) {
+            // Created high-priority side stream for low-latency completion trigger.
+        } else {
+            infinirtStreamCreate(&aux);
+        }
+        if (dev_kind == INFINI_DEVICE_ILUVATAR && use_hw_signal) {
+            infinirtIluvatarCommSignalCreate(&comm_sig);
+        }
+#else
         infinirtStreamCreate(&aux);
+#endif
     }
 
     ~CommGenTimer() {
+#ifdef ENABLE_ILUVATAR_API
+        if (comm_sig != nullptr) {
+            infinirtIluvatarCommSignalDestroy(comm_sig);
+            comm_sig = nullptr;
+        }
+#endif
         if (!enabled || calls[0] + calls[1] == 0) {
             return;
         }
@@ -56,7 +86,8 @@ struct CommGenTimer {
             float wm = 0.0f;
             const bool k_ok = infinirtEventSynchronize(e.k1) == INFINI_STATUS_SUCCESS
                               && infinirtEventElapsedTime(&km, e.k0, e.k1) == INFINI_STATUS_SUCCESS;
-            const bool w_ok = infinirtEventElapsedTime(&wm, e.k1, e.rel) == INFINI_STATUS_SUCCESS;
+            const bool w_ok = infinirtEventSynchronize(e.rel) == INFINI_STATUS_SUCCESS
+                              && infinirtEventElapsedTime(&wm, e.k1, e.rel) == INFINI_STATUS_SUCCESS;
             infinirtEventDestroy(e.k0);
             infinirtEventDestroy(e.k1);
             infinirtEventDestroy(e.rel);
@@ -158,7 +189,15 @@ void AllReduce::run() const {
     ct.last_n[bucket] = numel;
     if (sample) {
         infinirtEventRecord(e.k1, stream);
+#ifdef ENABLE_ILUVATAR_API
+        if (ct.comm_sig != nullptr) {
+            infinirtIluvatarCommSignalNotifyAndWait(ct.comm_sig, stream, ct.aux);
+        } else {
+            infinirtStreamWaitEvent(ct.aux, e.k1);
+        }
+#else
         infinirtStreamWaitEvent(ct.aux, e.k1);
+#endif
         infinirtEventRecord(e.rel, ct.aux);
         ct.samples.push_back(e);
         ct.taken[bucket] += 1;

@@ -3,6 +3,7 @@
 #include "../device.hpp"
 #include "../graph/graph.hpp"
 #include "common/op.hpp"
+#include <optional>
 
 namespace infinicore::op {
 
@@ -17,7 +18,10 @@ INFINICORE_GRAPH_OP_CLASS(
     const Tensor &,
     const Tensor &,
     const Tensor &,
-    Tensor);
+    Tensor,
+    std::optional<Tensor>,
+    std::optional<Tensor>,
+    std::optional<Tensor>);
 
 Tensor mamba_selective_scan(const Tensor &x,
                             const Tensor &dt,
@@ -27,7 +31,10 @@ Tensor mamba_selective_scan(const Tensor &x,
                             const Tensor &d,
                             const Tensor &gate,
                             const Tensor &dt_bias,
-                            Tensor state);
+                            Tensor state,
+                            std::optional<Tensor> cu_seqlens = std::nullopt,
+                            std::optional<Tensor> initial_state_indices = std::nullopt,
+                            std::optional<Tensor> final_state_indices = std::nullopt);
 
 void mamba_selective_scan_(Tensor out,
                            const Tensor &x,
@@ -38,6 +45,9 @@ void mamba_selective_scan_(Tensor out,
                            const Tensor &d,
                            const Tensor &gate,
                            const Tensor &dt_bias,
-                           Tensor state);
+                           Tensor state,
+                           std::optional<Tensor> cu_seqlens = std::nullopt,
+                           std::optional<Tensor> initial_state_indices = std::nullopt,
+                           std::optional<Tensor> final_state_indices = std::nullopt);
 
 } // namespace infinicore::op

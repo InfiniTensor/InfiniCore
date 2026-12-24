@@ -35,6 +35,13 @@ infiniStatus_t recv(
     int peer,
     infinicclComm_t comm,
     infinirtStream_t stream);
+infiniStatus_t allToAll(
+    const void *sendbuf,
+    void *recvbuf,
+    size_t count,
+    infiniDtype_t datatype,
+    infinicclComm_t comm,
+    infinirtStream_t stream);
 } // namespace infiniccl::cuda
 #else
 INFINICCL_DEVICE_API_NOOP(cuda)
@@ -73,6 +80,15 @@ inline infiniStatus_t recv(
     size_t,
     infiniDtype_t,
     int,
+    infinicclComm_t,
+    infinirtStream_t) {
+    return INFINI_STATUS_DEVICE_TYPE_NOT_SUPPORTED;
+}
+inline infiniStatus_t allToAll(
+    const void *,
+    void *,
+    size_t,
+    infiniDtype_t,
     infinicclComm_t,
     infinirtStream_t) {
     return INFINI_STATUS_DEVICE_TYPE_NOT_SUPPORTED;

@@ -15,6 +15,10 @@
 #include <vector>
 
 #include "../../utils.h"
+#include "infinirt_prof.h"
+#ifdef ENABLE_ILUVATAR_API
+#include "infinirt_iluvatar.h"
+#endif
 
 namespace {
 
@@ -57,6 +61,11 @@ struct ChunkCommTracker {
     std::string last_ctrl_token;
     std::vector<double> samples_ms;
     size_t calls_since_ctrl = 0;
+    uint32_t uva_chunk_seq = 0;
+    bool uva_hw_exposed = false;
+#ifdef ENABLE_ILUVATAR_API
+    infinirtIluvatarChunkChannel_t chunk_channel = nullptr;
+#endif
     std::mutex mu;
 
     ChunkCommTracker() {
@@ -87,6 +96,15 @@ struct ChunkCommTracker {
             cudaEventCreate(&ring[i].end_ev);
             ring[i].active = false;
         }
+#ifdef ENABLE_ILUVATAR_API
+        if (chunk_channel == nullptr) {
+            int hw = 0;
+            if (infinirtIluvatarChunkChannelIsHardwareAccelerated(&hw) == INFINI_STATUS_SUCCESS && hw != 0 &&
+                infinirtIluvatarChunkChannelCreate(&chunk_channel, 64) == INFINI_STATUS_SUCCESS) {
+                uva_hw_exposed = true;
+            }
+        }
+#endif
         events_init = true;
     }
 
@@ -149,7 +167,7 @@ struct ChunkCommTracker {
         double min_v = n ? sorted.front() : 0.0;
         double max_v = n ? sorted.back() : 0.0;
         double p50_v = n ? sorted[static_cast<size_t>(0.50 * (n - 1))] : 0.0;
-        double p95_v = n ? sorted[static_cast<size_t>(0.95 * (n - 1))] : 0.0;
+        double p95_v = n ? sorted[std::min(n - 1, static_cast<size_t>(std::ceil(0.95 * static_cast<double>(n))) - 1)] : 0.0;
         double p99_v = n ? sorted[static_cast<size_t>(0.99 * (n - 1))] : 0.0;
         double sum_v = 0.0;
         for (double x : sorted) {
@@ -163,6 +181,8 @@ struct ChunkCommTracker {
             ofs << "{\n"
                 << "  \"count\": " << n << ",\n"
                 << "  \"chunk_bytes\": " << chunk_bytes << ",\n"
+                << "  \"uva_hw_exposed\": " << (uva_hw_exposed ? "true" : "false") << ",\n"
+                << "  \"uva_chunks_notified\": " << uva_chunk_seq << ",\n"
                 << "  \"min_ms\": " << min_v << ",\n"
                 << "  \"p50_ms\": " << p50_v << ",\n"
                 << "  \"p95_ms\": " << p95_v << ",\n"
@@ -217,7 +237,15 @@ struct ChunkCommTracker {
         if (!events_init || !ring[slot_idx].active) {
             return;
         }
+#ifdef ENABLE_ILUVATAR_API
+        if (chunk_channel != nullptr) {
+            uva_chunk_seq += 1u;
+            infinirtIluvatarChunkChannelNotify(chunk_channel, static_cast<infinirtStream_t>(stream), uva_chunk_seq);
+        }
+#endif
         cudaEventRecord(ring[slot_idx].end_ev, stream);
+        // Flush BI-V150 UMD ring so end_ev isn't stranded in the next lazy batch after Notify's flush.
+        (void)cudaStreamQuery(stream);
     }
 
     ~ChunkCommTracker() {
@@ -225,6 +253,12 @@ struct ChunkCommTracker {
             std::lock_guard<std::mutex> lock(mu);
             drainLocked(true);
             flushLocked();
+#ifdef ENABLE_ILUVATAR_API
+            if (chunk_channel != nullptr) {
+                infinirtIluvatarChunkChannelDestroy(chunk_channel);
+                chunk_channel = nullptr;
+            }
+#endif
         }
     }
 };
@@ -397,9 +431,50 @@ infiniStatus_t allReduce(
         }
     }
 
+    const bool prof_on = infinirt_prof::is_active();
+    const uint64_t prof_t0 = prof_on ? infinirtSpecProfNowNs() : 0ULL;
+    const int comm_rank = comm != nullptr ? comm->rank : 0;
+    const int comm_ws = comm != nullptr ? comm->world_size : 1;
+
     if (chunk_elems >= count && !record_stats) {
+        int async_slot = -1;
+        if (prof_on && comm_rank == 0) {
+            static thread_local uint32_t ar_seq = 0;
+            if ((ar_seq++ & 3u) == 0u) {
+                cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+                if (cudaStreamIsCapturing(cuda_stream, &cap_status) == cudaSuccess &&
+                    cap_status == cudaStreamCaptureStatusNone) {
+                    async_slot = infinirtSpecProfAsyncBegin(
+                        0, stream, INFINI_PROF_COMM_WAIT, INFINI_PROF_LAYER_DEVICE_TRACE,
+                        static_cast<int32_t>(total_bytes), 1, comm_ws, "infiniccl_allreduce");
+                }
+            }
+        }
         CHECK_NCCL(ncclAllReduce(sendbuf, recvbuf, count, nccl_dtype,
                                  nccl_op, nccl_comm, cuda_stream));
+        if (async_slot >= 0) {
+            infinirtSpecProfAsyncEnd(async_slot, stream);
+        }
+        if (prof_on && comm_rank == 0) {
+            static thread_local uint32_t ar_gap_seq = 0;
+            if ((ar_gap_seq++ & 7u) == 0u) {
+                cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+                if (cudaStreamIsCapturing(cuda_stream, &cap_status) == cudaSuccess &&
+                    cap_status == cudaStreamCaptureStatusNone) {
+                    infinirtSpecProfMarkCommDone(0, stream);
+                }
+            }
+        }
+        if (prof_on) {
+            const uint64_t t1 = infinirtSpecProfNowNs();
+            const uint32_t dur = static_cast<uint32_t>(t1 >= prof_t0 ? (t1 - prof_t0) : 0ULL);
+            infinirtSpecProfRecord(INFINI_PROF_COMM_WAIT, INFINI_PROF_LAYER_COMM_LIB,
+                                   INFINI_PROF_TS_STEADY_CLOCK, comm_rank, prof_t0, dur,
+                                   static_cast<int32_t>(total_bytes), 1, comm_ws, 0u, "infiniccl_allreduce");
+            infinirtSpecProfRecord(INFINI_PROF_CHUNK_COMM, INFINI_PROF_LAYER_COMM_LIB,
+                                   INFINI_PROF_TS_STEADY_CLOCK, comm_rank, prof_t0, dur,
+                                   0, 1, static_cast<int32_t>(total_bytes), 0u, "allreduce_chunk_1");
+        }
         return INFINI_STATUS_SUCCESS;
     }
 
@@ -434,8 +509,30 @@ infiniStatus_t allReduce(
         if (slot_ok) {
             tracker.endChunk(cuda_stream, slot_idx);
         }
+        if (prof_on) {
+            const uint64_t ct1 = infinirtSpecProfNowNs();
+            const uint32_t cdur = static_cast<uint32_t>(ct1 >= prof_t0 ? (ct1 - prof_t0) : 0ULL);
+            infinirtSpecProfRecord(
+                INFINI_PROF_CHUNK_COMM,
+                tracker.uva_hw_exposed ? INFINI_PROF_LAYER_DRIVER_UVA : INFINI_PROF_LAYER_COMM_LIB,
+                tracker.uva_hw_exposed ? INFINI_PROF_TS_UVA_MEMOP : INFINI_PROF_TS_STEADY_CLOCK,
+                comm_rank, prof_t0, cdur,
+                static_cast<int32_t>(chunk_idx), static_cast<int32_t>(num_chunks),
+                static_cast<int32_t>(this_cnt * elem_bytes),
+                tracker.uva_hw_exposed ? 1u : 0u,
+                tracker.uva_hw_exposed ? "infiniccl_chunk_uva" : "infiniccl_chunk");
+        }
         offset += this_cnt;
         ++chunk_idx;
+    }
+
+    if (prof_on) {
+        const uint64_t t1 = infinirtSpecProfNowNs();
+        const uint32_t dur = static_cast<uint32_t>(t1 >= prof_t0 ? (t1 - prof_t0) : 0ULL);
+        infinirtSpecProfRecord(INFINI_PROF_COMM_WAIT, INFINI_PROF_LAYER_COMM_LIB,
+                               INFINI_PROF_TS_STEADY_CLOCK, comm_rank, prof_t0, dur,
+                               static_cast<int32_t>(total_bytes), static_cast<int32_t>(num_chunks),
+                               comm_ws, 1u, "infiniccl_allreduce_chunked");
     }
 
     return INFINI_STATUS_SUCCESS;
@@ -613,6 +710,42 @@ infiniStatus_t reduceScatterV(
             nccl_comm,
             cuda_stream));
         offset += send_counts[root] * infiniSizeOf(datatype);
+    }
+    CHECK_NCCL(ncclGroupEnd());
+
+    return INFINI_STATUS_SUCCESS;
+}
+
+infiniStatus_t allToAll(
+    const void *sendbuf,
+    void *recvbuf,
+    size_t count,
+    infiniDtype_t datatype,
+    infinicclComm_t comm,
+    infinirtStream_t stream) {
+
+    if (sendbuf == nullptr || recvbuf == nullptr || comm == nullptr) {
+        return INFINI_STATUS_NULL_POINTER;
+    }
+    if (count == 0) {
+        return INFINI_STATUS_SUCCESS;
+    }
+    CHECK_DTYPE(datatype, INFINI_DTYPE_F32, INFINI_DTYPE_F16, INFINI_DTYPE_BF16,
+                INFINI_DTYPE_I32, INFINI_DTYPE_I64, INFINI_DTYPE_U32, INFINI_DTYPE_U64);
+
+    auto cuda_stream = getCudaStream(stream);
+    ncclComm_t nccl_comm = getNcclComm(comm);
+    ncclDataType_t nccl_dtype = getNcclDtype(datatype);
+    const size_t chunk_bytes = count * getInfiniDtypeBytes(datatype);
+    const auto *src = static_cast<const char *>(sendbuf);
+    auto *dst = static_cast<char *>(recvbuf);
+
+    CHECK_NCCL(ncclGroupStart());
+    for (int peer = 0; peer < comm->world_size; ++peer) {
+        CHECK_NCCL(ncclSend(src + static_cast<size_t>(peer) * chunk_bytes,
+                            count, nccl_dtype, peer, nccl_comm, cuda_stream));
+        CHECK_NCCL(ncclRecv(dst + static_cast<size_t>(peer) * chunk_bytes,
+                            count, nccl_dtype, peer, nccl_comm, cuda_stream));
     }
     CHECK_NCCL(ncclGroupEnd());
 

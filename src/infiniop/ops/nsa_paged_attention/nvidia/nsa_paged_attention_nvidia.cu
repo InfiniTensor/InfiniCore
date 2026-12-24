@@ -15,7 +15,7 @@ namespace op::nsa_paged_attention::nvidia {
 
 namespace {
 
-template <typename Tindex, typename Tdata, typename Tgate>
+template <typename Tindex, typename Tdata, typename Tgate, int kMaxSel>
 INFINIOP_CUDA_KERNEL launchNsaPagedDecodeHd128(
     Tdata *out,
     const Tdata *q,
@@ -54,7 +54,7 @@ INFINIOP_CUDA_KERNEL launchNsaPagedDecodeHd128(
     ptrdiff_t gates_seq_stride,
     ptrdiff_t gates_branch_stride,
     ptrdiff_t gates_head_stride) {
-    op::nsa_paged_attention::cuda::nsaPagedDecodeHd128Kernel<Tindex, Tdata, Tgate>(
+    op::nsa_paged_attention::cuda::nsaPagedDecodeHd128Kernel<Tindex, Tdata, Tgate, kMaxSel>(
         out, q, k_cmp, v_cmp, k_cache, v_cache, block_tables, cache_lens, gates, num_heads, num_kv_heads, scale,
         max_num_blocks_per_seq, page_block_size, subblocks_per_page, nsa_block_size, window_size, select_blocks, q_stride, q_head_stride,
         k_cmp_block_stride, k_cmp_head_stride, v_cmp_block_stride, v_cmp_head_stride,
@@ -78,44 +78,52 @@ infiniStatus_t launchTyped(
     cudaStream_t stream) {
     dim3 grid(info.num_seqs, info.num_heads);
     dim3 block(256);
-    launchNsaPagedDecodeHd128<Tindex, Tdata, Tgate><<<grid, block, 0, stream>>>(
-        static_cast<Tdata *>(out),
-        static_cast<const Tdata *>(q),
-        static_cast<const Tdata *>(k_cmp),
-        static_cast<const Tdata *>(v_cmp),
-        static_cast<const Tdata *>(k_cache),
-        static_cast<const Tdata *>(v_cache),
-        static_cast<const Tindex *>(block_tables),
-        static_cast<const Tindex *>(cache_lens),
-        static_cast<const Tgate *>(gates),
-        info.num_heads,
-        info.num_kv_heads,
-        info.scale,
-        info.max_num_blocks_per_seq,
-        info.page_block_size,
-        info.subblocks_per_page,
-        info.nsa_block_size,
-        info.window_size,
-        info.select_blocks,
-        info.q_stride,
-        info.q_head_stride,
-        info.k_cmp_block_stride,
-        info.k_cmp_head_stride,
-        info.v_cmp_block_stride,
-        info.v_cmp_head_stride,
-        info.k_batch_stride,
-        info.k_head_stride,
-        info.k_row_stride,
-        info.v_batch_stride,
-        info.v_head_stride,
-        info.v_row_stride,
-        info.o_stride,
-        info.o_head_stride,
-        info.block_table_batch_stride,
-        info.cache_lens_stride,
-        info.gates_seq_stride,
-        info.gates_branch_stride,
-        info.gates_head_stride);
+    auto dispatch = [&](auto tag) {
+        constexpr int kMaxSel = decltype(tag)::value;
+        launchNsaPagedDecodeHd128<Tindex, Tdata, Tgate, kMaxSel><<<grid, block, 0, stream>>>(
+            static_cast<Tdata *>(out),
+            static_cast<const Tdata *>(q),
+            static_cast<const Tdata *>(k_cmp),
+            static_cast<const Tdata *>(v_cmp),
+            static_cast<const Tdata *>(k_cache),
+            static_cast<const Tdata *>(v_cache),
+            static_cast<const Tindex *>(block_tables),
+            static_cast<const Tindex *>(cache_lens),
+            static_cast<const Tgate *>(gates),
+            info.num_heads,
+            info.num_kv_heads,
+            info.scale,
+            info.max_num_blocks_per_seq,
+            info.page_block_size,
+            info.subblocks_per_page,
+            info.nsa_block_size,
+            info.window_size,
+            info.select_blocks,
+            info.q_stride,
+            info.q_head_stride,
+            info.k_cmp_block_stride,
+            info.k_cmp_head_stride,
+            info.v_cmp_block_stride,
+            info.v_cmp_head_stride,
+            info.k_batch_stride,
+            info.k_head_stride,
+            info.k_row_stride,
+            info.v_batch_stride,
+            info.v_head_stride,
+            info.v_row_stride,
+            info.o_stride,
+            info.o_head_stride,
+            info.block_table_batch_stride,
+            info.cache_lens_stride,
+            info.gates_seq_stride,
+            info.gates_branch_stride,
+            info.gates_head_stride);
+    };
+    if (info.select_blocks <= 8) {
+        dispatch(std::integral_constant<int, 8>{});
+    } else {
+        dispatch(std::integral_constant<int, 32>{});
+    }
     return INFINI_STATUS_SUCCESS;
 }
 

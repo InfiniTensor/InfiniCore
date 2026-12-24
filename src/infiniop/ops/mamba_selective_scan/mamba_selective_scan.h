@@ -29,11 +29,16 @@
                                      infiniopTensorDescriptor_t d_desc,                       \
                                      infiniopTensorDescriptor_t gate_desc,                    \
                                      infiniopTensorDescriptor_t dt_bias_desc,                 \
-                                     infiniopTensorDescriptor_t state_desc);                  \
+                                     infiniopTensorDescriptor_t state_desc,                   \
+                                     infiniopTensorDescriptor_t cu_seqlens_desc,              \
+                                     infiniopTensorDescriptor_t initial_state_indices_desc,   \
+                                     infiniopTensorDescriptor_t final_state_indices_desc);    \
         infiniStatus_t calculate(void *workspace, size_t workspace_size, void *out,           \
                                  const void *x, const void *dt, const void *b, const void *c, \
                                  const void *a_log, const void *d, const void *gate,          \
-                                 const void *dt_bias, void *state, void *stream) const;       \
+                                 const void *dt_bias, void *state,                            \
+                                 const void *cu_seqlens, const void *initial_state_indices,   \
+                                 const void *final_state_indices, void *stream) const;        \
     };                                                                                        \
     }
 
