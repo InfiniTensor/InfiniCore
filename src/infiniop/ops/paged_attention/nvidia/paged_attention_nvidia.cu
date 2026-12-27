@@ -198,7 +198,16 @@ infiniStatus_t Descriptor::create(
     // Workspace is independent of runtime env toggles; kernels will clamp num_splits <= kMaxSplits.
     constexpr size_t kMaxSplits = 8;
     const size_t per_split = info.num_seqs * info.num_heads * (info.value_size + 2) * sizeof(float);
-    const size_t workspace_bytes = kMaxSplits * per_split;
+    size_t workspace_bytes = kMaxSplits * per_split;
+#if defined(ENABLE_ILUVATAR_API)
+    if (info.dtype == INFINI_DTYPE_BF16 && info.index_dtype == INFINI_DTYPE_I32 && !alibi_slopes_desc.value_or(nullptr)
+        && info.num_seqs == 1 && info.num_heads == 4 && info.num_kv_heads == 1 && info.head_size == 128
+        && info.value_size == 128 && info.page_block_size == 256 && info.k_batch_stride == 256 * 128
+        && info.k_row_stride == 128 && info.v_row_stride == 128
+        && info.max_num_blocks_per_seq >= 64 && info.max_num_blocks_per_seq <= 512) {
+        workspace_bytes += 4 * info.max_num_blocks_per_seq * 256 * sizeof(float);
+    }
+#endif
 
     *desc_ptr = new Descriptor(
         new Opaque{reinterpret_cast<device::nvidia::Handle *>(handle)->internal()},

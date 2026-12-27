@@ -42,6 +42,38 @@ using argsort_bincount_with_inv_pos_fn = void (*)(const at::Tensor &, at::Tensor
 using expand_moe_input_with_inv_pos_fn = void (*)(at::Tensor &, std::optional<at::Tensor>, const at::Tensor &, const at::Tensor &, int64_t, int64_t, int64_t);
 using silu_and_mul_quant_fn = void (*)(at::Tensor &, std::optional<at::Tensor>, const at::Tensor &, int64_t);
 
+// ixformer exports the W8A8 MoE ABI under ixformer::infer. These signatures
+// intentionally remain separate from the legacy pyinfer ABI above.
+using ixformer_index_fn = void (*)(at::Tensor &, at::Tensor &, at::Tensor &, at::Tensor &,
+                                   const std::optional<at::Tensor> &,
+                                   const std::optional<at::Tensor> &,
+                                   const std::optional<at::Tensor> &, int64_t, int64_t, int64_t);
+using ixformer_expand_fn = void (*)(at::Tensor, at::Tensor, at::Tensor, at::Tensor,
+                                    const std::optional<at::Tensor> &,
+                                    const std::optional<at::Tensor> &,
+                                    const std::optional<at::Tensor> &, int64_t, int64_t,
+                                    int64_t, int64_t, bool);
+using ixformer_group_gemm_fn = void (*)(at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
+                                        const std::optional<at::Tensor> &,
+                                        const std::optional<at::Tensor> &, std::string, int64_t, int64_t,
+                                        const std::optional<at::Tensor> &,
+                                        const std::optional<at::Tensor> &);
+using ixformer_group_gemv_fn = void (*)(at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
+                                        const std::optional<at::Tensor> &,
+                                        const std::optional<at::Tensor> &,
+                                        const std::optional<at::Tensor> &,
+                                        const std::optional<at::Tensor> &,
+                                        const std::optional<at::Tensor> &, int64_t, int64_t, int64_t, int64_t);
+using ixformer_silu_quant_fn = void (*)(at::Tensor &, at::Tensor &, at::Tensor &,
+                                        const std::optional<at::Tensor> &,
+                                        const std::optional<at::Tensor> &,
+                                        const std::optional<at::Tensor> &, std::string,
+                                        const std::optional<at::Tensor> &, int64_t, int64_t, bool);
+using ixformer_reduce_fn = void (*)(at::Tensor, at::Tensor,
+                                    const std::optional<at::Tensor> &,
+                                    const std::optional<at::Tensor> &,
+                                    const std::optional<at::Tensor> &, double);
+
 template <typename Fn>
 class IluvatarVendorGraphOperator final : public graph::GraphOperator {
 public:
@@ -57,14 +89,35 @@ private:
 
 template <typename Fn>
 void record_or_run(Fn &&fn) {
-    using Op = IluvatarVendorGraphOperator<std::decay_t<Fn>>;
-    auto op = std::make_shared<Op>(std::forward<Fn>(fn));
     if (context::isGraphRecording()) {
-        context::addGraphOperator(op);
+        using Op = IluvatarVendorGraphOperator<std::decay_t<Fn>>;
+        context::addGraphOperator(std::make_shared<Op>(std::forward<Fn>(fn)));
     } else {
-        op->run();
+        fn();
     }
 }
+
+bool valid_expert_counts(const at::Tensor &counts, int64_t rows) {
+    const auto n = counts.numel();
+    if (!n) {
+        return false;
+    }
+    // The op passes dense int32 host counts. Preserve ATen semantics for
+    // other layouts, dtypes and lazy views passed directly to the adaptor.
+    if (counts.scalar_type() != at::kInt || counts.layout() != at::kStrided
+        || !counts.is_contiguous() || counts.is_neg() || counts._is_zerotensor()) {
+        return counts.sum().item<int64_t>() == rows && counts.min().item<int32_t>() >= 0;
+    }
+    const auto *data = counts.const_data_ptr<int32_t>();
+    for (int64_t i = 0; i < n; ++i) {
+        if (data[i] < 0 || data[i] > rows) {
+            return false;
+        }
+        rows -= data[i];
+    }
+    return rows == 0;
+}
+
 using moe_sum_vendor_fn = void (*)(at::Tensor &, const at::Tensor &, std::optional<at::Tensor>, std::optional<at::Tensor>, double, double);
 using fused_indexer_postprocess_fn = void (*)(at::Tensor &, at::Tensor &, at::Tensor &, at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &, int64_t, bool, double, double);
 using indexer_k_cache_fn = void (*)(const at::Tensor &, at::Tensor &, const at::Tensor &);
@@ -110,6 +163,13 @@ struct Symbols {
     map_decode_indices_fn map_decode_indices = nullptr;
     sparse_flash_attn_fn sparse_flash_attn = nullptr;
     void *ix_handle = nullptr;
+    std::string ixformer_error;
+    ixformer_index_fn ixformer_index = nullptr;
+    ixformer_expand_fn ixformer_expand = nullptr;
+    ixformer_group_gemm_fn ixformer_group_gemm = nullptr;
+    ixformer_group_gemv_fn ixformer_group_gemv = nullptr;
+    ixformer_silu_quant_fn ixformer_silu_quant = nullptr;
+    ixformer_reduce_fn ixformer_reduce = nullptr;
     topk_indices_context_lens_fn topk_indices_context_lens = nullptr;
     flash_mla_sparse_v2_fn flash_mla_sparse_v2 = nullptr;
     std::string error;
@@ -234,6 +294,56 @@ Symbols &symbols() {
             syms.error = "Iluvatar vendor extension not found";
         }
 
+        // Current CoreX images expose the required MoE kernels from ixformer.
+        // Keep this independent from the legacy vllm _C/pyinfer probe above.
+        // The "Ss" symbols below pass libstdc++ ABI 0 strings by value.
+        // dlsym alone cannot verify that our caller uses the same layout.
+#if !defined(_GLIBCXX_USE_CXX11_ABI) || _GLIBCXX_USE_CXX11_ABI != 0
+        syms.ixformer_error = "ixformer MoE requires libstdc++ C++11 ABI 0";
+#else
+        const char *ixformer_env_path = std::getenv("INFINICORE_IXFORMER_SO");
+        const char *ixformer_paths[] = {
+            ixformer_env_path,
+            "libixformer.so",
+        };
+        for (const char *path : ixformer_paths) {
+            if (path == nullptr || path[0] == '\0') {
+                continue;
+            }
+            void *handle = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
+            if (!handle) {
+                syms.ixformer_error = dlerror();
+                continue;
+            }
+            auto index_fn = reinterpret_cast<ixformer_index_fn>(dlsym(
+                handle, "_ZN8ixformer5infer27moe_compute_token_index_apiERN2at6TensorES3_S3_S3_RKSt8optionalIS2_ES7_S7_lll"));
+            auto expand_fn = reinterpret_cast<ixformer_expand_fn>(dlsym(
+                handle, "_ZN8ixformer5infer36moe_expand_input_dynamic_scaled_int8EN2at6TensorES2_S2_S2_RKSt8optionalIS2_ES6_S6_llllb"));
+            auto group_gemm_fn = reinterpret_cast<ixformer_group_gemm_fn>(dlsym(
+                handle, "_ZN8ixformer5infer19moe_w8a8_group_gemmEN2at6TensorES2_S2_S2_S2_S2_RKSt8optionalIS2_ES6_SsllS6_S6_"));
+            auto group_gemv_fn = reinterpret_cast<ixformer_group_gemv_fn>(dlsym(
+                handle, "_ZN8ixformer5infer19moe_w8a8_group_gemvEN2at6TensorES2_S2_S2_S2_S2_RKSt8optionalIS2_ES6_S6_S6_S6_llll"));
+            auto silu_fn = reinterpret_cast<ixformer_silu_quant_fn>(dlsym(
+                handle, "_ZN8ixformer5infer30activation_dynamic_scaled_int8ERN2at6TensorES3_S3_RKSt8optionalIS2_ES7_S7_SsS7_llb"));
+            auto reduce_fn = reinterpret_cast<ixformer_reduce_fn>(dlsym(
+                handle, "_ZN8ixformer5infer21moe_output_reduce_sumEN2at6TensorES2_RKSt8optionalIS2_ES6_S6_d"));
+            if (!index_fn || !expand_fn || !group_gemm_fn || !group_gemv_fn || !silu_fn || !reduce_fn) {
+                syms.ixformer_error = "incomplete ixformer MoE ABI";
+                dlclose(handle);
+                continue;
+            }
+            // Keep the provider loaded while its function pointers are registered.
+            syms.ixformer_error.clear();
+            syms.ixformer_index = index_fn;
+            syms.ixformer_expand = expand_fn;
+            syms.ixformer_group_gemm = group_gemm_fn;
+            syms.ixformer_group_gemv = group_gemv_fn;
+            syms.ixformer_silu_quant = silu_fn;
+            syms.ixformer_reduce = reduce_fn;
+            break;
+        }
+#endif
+
         const char *ix_env_path = std::getenv("INFINICORE_IXTRITURBO_OPS_SO");
         const char *ix_paths[] = {
             ix_env_path,
@@ -268,7 +378,7 @@ Symbols &symbols() {
             syms.ix_error = "ixtriturbo ops extension not found";
         }
 #else
-            syms.error = "InfiniCore was not built with ENABLE_ILUVATAR_API";
+        syms.error = "InfiniCore was not built with ENABLE_ILUVATAR_API";
 #endif
     });
     return syms;
@@ -329,7 +439,8 @@ bool w4a8_group_gemm_available() {
 }
 
 bool w8a8_group_gemm_available() {
-    return symbols().w8a8_group_gemm != nullptr;
+    const auto &syms = symbols();
+    return syms.w8a8_group_gemm != nullptr || syms.ixformer_group_gemm != nullptr;
 }
 
 bool w16a16_group_gemm_available() {
@@ -337,19 +448,23 @@ bool w16a16_group_gemm_available() {
 }
 
 bool argsort_bincount_with_inv_pos_available() {
-    return symbols().argsort_bincount_with_inv_pos != nullptr;
+    const auto &syms = symbols();
+    return syms.argsort_bincount_with_inv_pos != nullptr || syms.ixformer_index != nullptr;
 }
 
 bool expand_moe_input_with_inv_pos_available() {
-    return symbols().expand_moe_input_with_inv_pos != nullptr;
+    const auto &syms = symbols();
+    return syms.expand_moe_input_with_inv_pos != nullptr || syms.ixformer_expand != nullptr;
 }
 
 bool silu_and_mul_quant_available() {
-    return symbols().silu_and_mul_quant != nullptr;
+    const auto &syms = symbols();
+    return syms.silu_and_mul_quant != nullptr || syms.ixformer_silu_quant != nullptr;
 }
 
 bool moe_sum_vendor_available() {
-    return symbols().moe_sum_vendor != nullptr;
+    const auto &syms = symbols();
+    return syms.moe_sum_vendor != nullptr || syms.ixformer_reduce != nullptr;
 }
 
 bool fused_deepseek_v2_indexer_postprocess_available() { return symbols().fused_indexer_postprocess != nullptr; }
@@ -536,13 +651,41 @@ void w4a8_group_gemm(at::Tensor &out, const at::Tensor &input, const at::Tensor 
 
 void w8a8_group_gemm(at::Tensor &out, const at::Tensor &input, const at::Tensor &weight, const at::Tensor &input_scale, const at::Tensor &weight_scale, const at::Tensor &tokens_per_experts, std::optional<at::Tensor> sorted_token_ids, std::optional<at::Tensor> bias, bool trans_weight, bool is_decode) {
     auto &syms = symbols();
-    if (!syms.w8a8_group_gemm) {
-        throw std::runtime_error("Iluvatar vendor extension w8a8_group_gemm unavailable: " + syms.error);
+    if ((!trans_weight || is_decode || !syms.w8a8_group_gemm) && !syms.ixformer_group_gemm) {
+        throw std::runtime_error("W8A8 layout requires ixformer: " + syms.ixformer_error);
+    }
+    if (is_decode && (trans_weight || tokens_per_experts.is_cpu())) {
+        throw std::runtime_error("ixformer W8A8 decode requires NN weights and device counts");
     }
     record_or_run([=]() mutable {
         INFINICORE_ILUVATAR_VENDOR_STREAM_GUARD();
         auto &run_syms = symbols();
-        run_syms.w8a8_group_gemm(out, input, weight, input_scale, weight_scale, tokens_per_experts, sorted_token_ids, bias, trans_weight, is_decode);
+        if (trans_weight && !is_decode && run_syms.w8a8_group_gemm) {
+            run_syms.w8a8_group_gemm(out, input, weight, input_scale, weight_scale, tokens_per_experts, sorted_token_ids, bias, trans_weight, is_decode);
+            return;
+        }
+        if (sorted_token_ids && sorted_token_ids->device() != input.device()) {
+            throw std::runtime_error("ixformer requires device-local sorted indices");
+        }
+        auto xs = input_scale.squeeze(-1);
+        auto ws = weight_scale.squeeze(-1);
+        if (is_decode) {
+            const std::optional<at::Tensor> empty;
+            run_syms.ixformer_group_gemv(
+                out, input, weight, xs, ws, tokens_per_experts,
+                empty, empty, sorted_token_ids, bias, empty, 0, -1, 0, out.size(0));
+            return;
+        }
+        const std::optional<at::Tensor> empty;
+        // Only the prefill GEMM takes host counts. GEMV stays on device.
+        const auto counts = tokens_per_experts.cpu();
+        if (!valid_expert_counts(counts, out.size(0))) {
+            throw std::invalid_argument("ixformer expert counts must partition the input rows");
+        }
+        run_syms.ixformer_group_gemm(
+            out, input, weight, xs, ws, counts,
+            sorted_token_ids, bias, trans_weight ? std::string("TN") : std::string("NN"),
+            0, out.size(0), empty, empty);
     });
 }
 
@@ -560,49 +703,86 @@ void w16a16_group_gemm(at::Tensor &out, const at::Tensor &input, const at::Tenso
 
 void argsort_bincount_with_inv_pos(const at::Tensor &topk_ids, at::Tensor &tokens_per_experts, at::Tensor &sorted_indices, at::Tensor &inv_pos, int64_t num_experts) {
     auto &syms = symbols();
-    if (!syms.argsort_bincount_with_inv_pos) {
-        throw std::runtime_error("Iluvatar vendor extension argsort_bincount_with_inv_pos unavailable: " + syms.error);
+    if (!syms.argsort_bincount_with_inv_pos && !syms.ixformer_index) {
+        throw std::runtime_error("Iluvatar MoE routing extension unavailable: " + syms.error);
     }
     record_or_run([=]() mutable {
         INFINICORE_ILUVATAR_VENDOR_STREAM_GUARD();
         auto &run_syms = symbols();
-        run_syms.argsort_bincount_with_inv_pos(topk_ids, tokens_per_experts, sorted_indices, inv_pos, num_experts);
+        if (run_syms.argsort_bincount_with_inv_pos) {
+            run_syms.argsort_bincount_with_inv_pos(topk_ids, tokens_per_experts, sorted_indices, inv_pos, num_experts);
+            return;
+        }
+        const std::optional<at::Tensor> empty;
+        auto ids = topk_ids;
+        run_syms.ixformer_index(ids, inv_pos, sorted_indices,
+                                tokens_per_experts, empty, empty, empty,
+                                0, num_experts, num_experts);
     });
 }
 
 void expand_moe_input_with_inv_pos(at::Tensor &expand_states, std::optional<at::Tensor> expand_scales, const at::Tensor &hidden_states, const at::Tensor &inv_pos, int64_t top_k, int64_t group_size, int64_t format) {
     auto &syms = symbols();
-    if (!syms.expand_moe_input_with_inv_pos) {
-        throw std::runtime_error("Iluvatar vendor extension expand_moe_input_with_inv_pos unavailable: " + syms.error);
+    if (!syms.expand_moe_input_with_inv_pos && !syms.ixformer_expand) {
+        throw std::runtime_error("Iluvatar MoE input expansion extension unavailable: " + syms.error);
     }
     record_or_run([=]() mutable {
         INFINICORE_ILUVATAR_VENDOR_STREAM_GUARD();
         auto &run_syms = symbols();
-        run_syms.expand_moe_input_with_inv_pos(expand_states, expand_scales, hidden_states, inv_pos, top_k, group_size, format);
+        if (run_syms.expand_moe_input_with_inv_pos) {
+            run_syms.expand_moe_input_with_inv_pos(expand_states, expand_scales, hidden_states, inv_pos, top_k, group_size, format);
+            return;
+        }
+        if (format != 1 || !expand_scales || !expand_scales->defined()) {
+            throw std::runtime_error("ixformer dynamic expansion requires format=1 and an output scale tensor");
+        }
+        const std::optional<at::Tensor> empty;
+        // CoreX uses src_to_dst when supplied. The required dst_to_src
+        // argument is unused in this mode, so reuse the index storage.
+        run_syms.ixformer_expand(
+            expand_states, expand_scales->squeeze(-1), hidden_states, inv_pos, inv_pos, empty, empty,
+            expand_states.size(0), top_k, 0, expand_states.size(1) - hidden_states.size(1), false);
     });
 }
 
 void silu_and_mul_quant(at::Tensor &output, std::optional<at::Tensor> output_scale, const at::Tensor &input, int64_t format) {
     auto &syms = symbols();
-    if (!syms.silu_and_mul_quant) {
-        throw std::runtime_error("Iluvatar vendor extension silu_and_mul_quant unavailable: " + syms.error);
+    if (!syms.silu_and_mul_quant && !syms.ixformer_silu_quant) {
+        throw std::runtime_error("Iluvatar SiLU quant extension unavailable: " + syms.error);
     }
     record_or_run([=]() mutable {
         INFINICORE_ILUVATAR_VENDOR_STREAM_GUARD();
         auto &run_syms = symbols();
-        run_syms.silu_and_mul_quant(output, output_scale, input, format);
+        if (run_syms.silu_and_mul_quant) {
+            run_syms.silu_and_mul_quant(output, output_scale, input, format);
+            return;
+        }
+        if (format != 1 || !output_scale) {
+            throw std::runtime_error("ixformer SiLU quant requires an output scale tensor");
+        }
+        auto x = input;
+        auto scales = output_scale->squeeze(-1);
+        run_syms.ixformer_silu_quant(output, scales, x, std::nullopt, std::nullopt, std::nullopt,
+                                     "swiglu", std::nullopt, 0, 0, false);
     });
 }
 
 void moe_sum_vendor(at::Tensor &output, const at::Tensor &input, std::optional<at::Tensor> topk_weights, std::optional<at::Tensor> extra_residual, double routed_scale, double residual_scale) {
     auto &syms = symbols();
-    if (!syms.moe_sum_vendor) {
-        throw std::runtime_error("Iluvatar vendor extension moe_sum unavailable: " + syms.error);
+    if (!syms.moe_sum_vendor && !syms.ixformer_reduce) {
+        throw std::runtime_error("Iluvatar MoE reduction extension unavailable: " + syms.error);
     }
     record_or_run([=]() mutable {
         INFINICORE_ILUVATAR_VENDOR_STREAM_GUARD();
         auto &run_syms = symbols();
-        run_syms.moe_sum_vendor(output, input, topk_weights, extra_residual, routed_scale, residual_scale);
+        if (run_syms.moe_sum_vendor) {
+            run_syms.moe_sum_vendor(output, input, topk_weights, extra_residual, routed_scale, residual_scale);
+            return;
+        }
+        if (extra_residual && residual_scale != 1.0) {
+            throw std::runtime_error("ixformer requires unit residual scale");
+        }
+        run_syms.ixformer_reduce(output, input, topk_weights, std::nullopt, extra_residual, routed_scale);
     });
 }
 

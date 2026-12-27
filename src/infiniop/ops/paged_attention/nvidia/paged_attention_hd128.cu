@@ -424,11 +424,23 @@ INFINIOP_CUDA_KERNEL flashAttentionDecodeHd128SplitKvCombine(
 #if defined(ENABLE_ILUVATAR_API)
 namespace {
 
-__device__ __forceinline__ float iluvatar_dot2_bf16(const uint2 &qa, const uint2 &kb) {
+__device__ __forceinline__ float iluvatar_dot2_bf16(const uint2 &qa, const uint2 &kb, bool pairwise) {
     const v2bf16 *q2 = reinterpret_cast<const v2bf16 *>(&qa);
     const v2bf16 *k2 = reinterpret_cast<const v2bf16 *>(&kb);
     float s = __ivcorex_bfdot2(q2[0], k2[0], 0.0f);
-    return __ivcorex_bfdot2(q2[1], k2[1], s);
+    if (!pairwise) {
+        return __ivcorex_bfdot2(q2[1], k2[1], s);
+    }
+    // Match the generic CTA's QK addition tree. Reduce the even and odd
+    // pairs within each 64-element half before combining the two halves.
+    float odd = __ivcorex_bfdot2(q2[1], k2[1], 0.0f);
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        s += __shfl_xor_sync(0xffffffffu, s, off, 32);
+        odd += __shfl_xor_sync(0xffffffffu, odd, off, 32);
+    }
+    s += odd;
+    return s + __shfl_xor_sync(0xffffffffu, s, 16, 32);
 }
 
 __device__ __forceinline__ float iluvatar_dot2_fp16(const uint2 &qa, const uint2 &kb) {
@@ -489,10 +501,68 @@ __device__ __forceinline__ Tdata iluvatar_from_float(float v) {
     }
 }
 
+// One warp reads a key once for four queries. Materialize unscaled scores
+// so the original per-page softmax and value reductions stay unchanged.
+__global__ void iluvatarGqaScores(const __nv_bfloat16 *__restrict__ q,
+                                  const __nv_bfloat16 *__restrict__ k,
+                                  const int32_t *__restrict__ table,
+                                  const int32_t *__restrict__ length,
+                                  int capacity, float *__restrict__ scores) {
+    const int lane = threadIdx.x & 31;
+    const int len = min(*length, capacity);
+    uint2 query[4];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        query[h] = reinterpret_cast<const uint2 *>(q)[h * 32 + lane];
+    }
+    for (int t = (blockIdx.x * blockDim.x + threadIdx.x) / 32; t < len; t += gridDim.x * blockDim.x / 32) {
+        const size_t row = static_cast<size_t>(table[t / 256]) * 256 + t % 256;
+        const uint2 key = reinterpret_cast<const uint2 *>(k)[row * 32 + lane];
+        if (len <= 256) {
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                float s = iluvatar_dot2_bf16(query[h], key, false);
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    s += __shfl_xor_sync(0xffffffffu, s, off, 32);
+                }
+                if (lane == 0) {
+                    scores[h * capacity + t] = s;
+                }
+            }
+            continue;
+        }
+        // Keep the XOR 8,4,2,1 tree for both BF16 pairs. Each stage
+        // exchanges half the partials and retains the half owned by this lane.
+        float part[8];
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            part[h] = __ivcorex_bfdot2(__builtin_bit_cast(v2bf16, query[h].x), __builtin_bit_cast(v2bf16, key.x), 0.0f);
+            part[h + 4] = __ivcorex_bfdot2(__builtin_bit_cast(v2bf16, query[h].y), __builtin_bit_cast(v2bf16, key.y), 0.0f);
+        }
+#pragma unroll
+        for (int n = 4; n; n >>= 1) {
+            const bool high = (lane & (2 * n)) != 0;
+#pragma unroll
+            for (int j = 0; j < n; ++j) {
+                float send = high ? part[j] : part[j + n];
+                float peer = __shfl_xor_sync(0xffffffffu, send, 2 * n, 32);
+                part[j] = high ? peer + part[j + n] : part[j] + peer;
+            }
+        }
+        float s = part[0] + __shfl_xor_sync(0xffffffffu, part[0], 1, 32);
+        s += __shfl_xor_sync(0xffffffffu, s, 8, 32);
+        s += __shfl_xor_sync(0xffffffffu, s, 16, 32);
+        if (lane < 8 && !(lane & 1)) {
+            scores[(lane / 2) * capacity + t] = s;
+        }
+    }
+}
+
 // BI-V150 Native 32-lane uint2 (u64) + __ldkop<2> (L1-bypass streaming) Paged Decode Attention (hd=128).
 // Reaches ~530 GB/s (47.5 us on FM9G-70B c=4 L=1536, 14.8x faster than generic 32-lane CTA kernel,
 // 2.35x faster than SGLang Triton _split+_merge), zero host sync, 100% CUDA-Graph compatible.
-template <typename Tindex, typename Tdata, int THREADS, int UNROLL_T, bool IS_SPLIT>
+template <typename Tindex, typename Tdata, int THREADS, int UNROLL_T, bool IS_SPLIT, bool Pairwise = false, bool PackedPage = false, bool SharedScores = false>
 __global__ void iluvatarDecodeHd128Sw32Kernel(
     Tdata *__restrict__ out,
     float *__restrict__ p_acc,
@@ -517,6 +587,10 @@ __global__ void iluvatarDecodeHd128Sw32Kernel(
     ptrdiff_t v_head_stride,
     ptrdiff_t o_stride,
     int num_splits) {
+    if constexpr (PackedPage) {
+        static_assert(IS_SPLIT);
+        page_block_size = 256;
+    }
     constexpr int NSW = THREADS / 32;
     const int tid = threadIdx.x;
     const int sw = tid >> 5;
@@ -528,10 +602,14 @@ __global__ void iluvatarDecodeHd128Sw32Kernel(
     const int num_heads = static_cast<int>(gridDim.x);
     const int kv_head = head_idx / (num_heads / num_kv_heads);
 
-    const int seq_len = static_cast<int>(cache_lens[seq_idx]);
+    const int seq_len = SharedScores ? min(static_cast<int>(cache_lens[seq_idx]), max_blocks * 256) : static_cast<int>(cache_lens[seq_idx]);
+    // A graph can replay both single-page and multi-page requests. Keep
+    // the original reduction while only one KV page contributes.
+    const bool pairwise = Pairwise && seq_len > page_block_size;
     const int n = static_cast<int>(gridDim.y) * num_heads;
     const int out_idx = split_idx * n + seq_idx * num_heads + head_idx;
 
+    const float *head_scores = SharedScores ? p_l + kMaxSplits * n + head_idx * max_blocks * 256 : nullptr;
     if (seq_len <= 0) {
         if constexpr (IS_SPLIT) {
             if (tid == 0) {
@@ -553,6 +631,13 @@ __global__ void iluvatarDecodeHd128Sw32Kernel(
     int p0 = 0;
     int p1 = total_pages;
     if constexpr (IS_SPLIT) {
+        if constexpr (PackedPage && !Pairwise) {
+            // The captured grid covers long requests. On shorter replays
+            // retain the original split boundaries and emit neutral extras.
+            if (seq_len > 64 * page_block_size) {
+                num_splits = static_cast<int>(gridDim.z);
+            }
+        }
         const int pages_per_split = (total_pages + num_splits - 1) / num_splits;
         p0 = split_idx * pages_per_split;
         p1 = min(total_pages, p0 + pages_per_split);
@@ -571,7 +656,7 @@ __global__ void iluvatarDecodeHd128Sw32Kernel(
     const uint2 q_u2 = *reinterpret_cast<const uint2 *>(q + seq_idx * q_stride + head_idx * 128 + lane * 4);
     constexpr float kLog2e = 1.4426950408889634f;
     const float scale_log2 = scale * kLog2e;
-    const float alibi_log2 = (alibi_slopes != nullptr) ? (alibi_slopes[head_idx] * kLog2e) : 0.0f;
+    const float alibi_log2 = (!PackedPage && alibi_slopes != nullptr) ? (alibi_slopes[head_idx] * kLog2e) : 0.0f;
 
     float m = -1e30f;
     float l = 0.0f;
@@ -579,11 +664,19 @@ __global__ void iluvatarDecodeHd128Sw32Kernel(
 
     const Tindex *bt = block_tables + static_cast<size_t>(seq_idx) * max_blocks;
     const int full_pages = seq_len / page_block_size;
-    const int krs4 = static_cast<int>(k_row_stride >> 2);
-    const int vrs4 = static_cast<int>(v_row_stride >> 2);
+    const int krs4 = PackedPage ? 128 / 4 : static_cast<int>(k_row_stride >> 2);
+    const int vrs4 = PackedPage ? 128 / 4 : static_cast<int>(v_row_stride >> 2);
 
+    // Overlap the next page-table lookup with this page's attention.
+    // Empty splits returned above. Never read an inactive table entry.
+    Tindex page_id = PackedPage ? bt[p0] : 0;
     for (int p = p0; p < p1; ++p) {
-        const size_t phys = static_cast<size_t>(bt[p]);
+        const size_t phys = static_cast<size_t>(PackedPage ? page_id : bt[p]);
+        if constexpr (PackedPage) {
+            if (p + 1 < p1) {
+                page_id = bt[p + 1];
+            }
+        }
         // Uniform CTA base pointers for __ldkop<2> -> zero int32 overflow for arbitrary KV cache size!
         const uint2 *__restrict__ k_page = reinterpret_cast<const uint2 *>(
             k_cache + phys * static_cast<size_t>(k_batch_stride) + static_cast<size_t>(kv_head) * static_cast<size_t>(k_head_stride));
@@ -599,14 +692,18 @@ __global__ void iluvatarDecodeHd128Sw32Kernel(
 #pragma unroll
             for (int u = 0; u < UNROLL_T; ++u) {
                 const int tu = t + u * NSW;
-                ku[u] = __ldkop<2>(k_page, tu * krs4 + lane);
+                if constexpr (!SharedScores) {
+                    ku[u] = __ldkop<2>(k_page, tu * krs4 + lane);
+                }
                 vu[u] = __ldkop<2>(v_page, tu * vrs4 + lane);
             }
             float qk[UNROLL_T];
 #pragma unroll
             for (int u = 0; u < UNROLL_T; ++u) {
-                if constexpr (std::is_same_v<Tdata, __nv_bfloat16>) {
-                    qk[u] = iluvatar_dot2_bf16(q_u2, ku[u]);
+                if constexpr (SharedScores) {
+                    qk[u] = head_scores[p_tok_base + t + u * NSW];
+                } else if constexpr (std::is_same_v<Tdata, __nv_bfloat16>) {
+                    qk[u] = iluvatar_dot2_bf16(q_u2, ku[u], pairwise);
                 } else {
                     qk[u] = iluvatar_dot2_fp16(q_u2, ku[u]);
                 }
@@ -615,7 +712,9 @@ __global__ void iluvatarDecodeHd128Sw32Kernel(
             for (int off = 16; off >= 1; off >>= 1) {
 #pragma unroll
                 for (int u = 0; u < UNROLL_T; ++u) {
-                    qk[u] += __shfl_xor_sync(0xffffffffu, qk[u], off, 32);
+                    if (!SharedScores && !pairwise) {
+                        qk[u] += __shfl_xor_sync(0xffffffffu, qk[u], off, 32);
+                    }
                 }
             }
             float mt = m;
@@ -644,17 +743,21 @@ __global__ void iluvatarDecodeHd128Sw32Kernel(
         }
 
         for (; t < tok_end; t += NSW) {
-            const uint2 ku = __ldkop<2>(k_page, t * krs4 + lane);
+            const uint2 ku = SharedScores ? uint2{} : __ldkop<2>(k_page, t * krs4 + lane);
             const uint2 vu = __ldkop<2>(v_page, t * vrs4 + lane);
             float s;
-            if constexpr (std::is_same_v<Tdata, __nv_bfloat16>) {
-                s = iluvatar_dot2_bf16(q_u2, ku);
+            if constexpr (SharedScores) {
+                s = head_scores[p_tok_base + t];
+            } else if constexpr (std::is_same_v<Tdata, __nv_bfloat16>) {
+                s = iluvatar_dot2_bf16(q_u2, ku, pairwise);
             } else {
                 s = iluvatar_dot2_fp16(q_u2, ku);
             }
 #pragma unroll
             for (int off = 16; off >= 1; off >>= 1) {
-                s += __shfl_xor_sync(0xffffffffu, s, off, 32);
+                if (!SharedScores && !pairwise) {
+                    s += __shfl_xor_sync(0xffffffffu, s, off, 32);
+                }
             }
             s *= scale_log2;
             if (alibi_log2 != 0.0f) {
@@ -824,16 +927,44 @@ bool try_launch_iluvatar_fast_decode_hd128(
         float *p_m = p_acc + acc_elems;
         float *p_l = p_m + m_elems;
         dim3 grid_s(static_cast<uint32_t>(num_heads), static_cast<uint32_t>(num_seqs), static_cast<uint32_t>(splits));
-        iluvatarDecodeHd128Sw32Kernel<Tindex, Tdata, 512, 4, true><<<grid_s, 512, 0, stream>>>(
-            nullptr, p_acc, p_m, p_l,
-            q, k_cache, v_cache, block_tables, cache_lens, alibi_slopes,
-            static_cast<int>(num_kv_heads), scale,
-            static_cast<int>(max_num_blocks_per_seq), static_cast<int>(page_block_size),
-            q_stride, k_batch_stride, k_row_stride, k_head_stride,
-            v_batch_stride, v_row_stride, v_head_stride, o_stride, splits);
+        auto launch = [&](auto pairwise, auto packed, auto shared) {
+            iluvatarDecodeHd128Sw32Kernel<Tindex, Tdata, 512, 4, true, decltype(pairwise)::value, decltype(packed)::value, decltype(shared)::value><<<grid_s, 512, 0, stream>>>(
+                nullptr, p_acc, p_m, p_l,
+                q, k_cache, v_cache, block_tables, cache_lens, alibi_slopes,
+                static_cast<int>(num_kv_heads), scale,
+                static_cast<int>(max_num_blocks_per_seq), static_cast<int>(page_block_size),
+                q_stride, k_batch_stride, k_row_stride, k_head_stride,
+                v_batch_stride, v_row_stride, v_head_stride, o_stride, splits);
+        };
+        const bool gqa = num_heads / num_kv_heads == 4;
+        if constexpr (std::is_same_v<Tdata, __nv_bfloat16> && std::is_same_v<Tindex, int32_t>) {
+            const bool packed = num_seqs == 1 && page_block_size == 256 && !alibi_slopes
+                             && k_row_stride == 128 && v_row_stride == 128;
+            if (packed && num_heads == 4 && num_kv_heads == 1) {
+                if (k_batch_stride == 256 * 128 && max_num_blocks_per_seq >= 64 && max_num_blocks_per_seq <= 512
+                    && workspace_size >= needed_bytes + 4 * max_num_blocks_per_seq * 256 * sizeof(float)) {
+                    iluvatarGqaScores<<<512, 256, 0, stream>>>(
+                        q, k_cache, block_tables, cache_lens, static_cast<int>(max_num_blocks_per_seq) * 256, p_l + l_elems);
+                    launch(std::true_type{}, std::true_type{}, std::true_type{});
+                } else {
+                    launch(std::true_type{}, std::true_type{}, std::false_type{});
+                }
+            } else if (packed && num_heads == 8 && num_kv_heads == num_heads && max_num_blocks_per_seq > 64) {
+                grid_s.z = kMaxSplits;
+                launch(std::false_type{}, std::true_type{}, std::false_type{});
+            } else if (gqa) {
+                launch(std::true_type{}, std::false_type{}, std::false_type{});
+            } else {
+                launch(std::false_type{}, std::false_type{}, std::false_type{});
+            }
+        } else if (gqa) {
+            launch(std::is_same<Tdata, __nv_bfloat16>{}, std::false_type{}, std::false_type{});
+        } else {
+            launch(std::false_type{}, std::false_type{}, std::false_type{});
+        }
         dim3 grid_c(static_cast<uint32_t>(num_heads), static_cast<uint32_t>(num_seqs), 1);
         iluvatarDecodeHd128CombineKernel<Tdata><<<grid_c, 128, 0, stream>>>(
-            out, p_acc, p_m, p_l, splits, o_stride);
+            out, p_acc, p_m, p_l, static_cast<int>(grid_s.z), o_stride);
         return true;
     }
 
@@ -888,8 +1019,7 @@ infiniStatus_t launch_decode_hd128_impl(
                 static thread_local uint32_t pa_seq = 0;
                 if ((pa_seq++ & 3u) == 0u) {
                     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-                    if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-                        cap_status == cudaStreamCaptureStatusNone) {
+                    if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status == cudaStreamCaptureStatusNone) {
                         gpu_slot = infinirtSpecProfAsyncBegin(
                             0, static_cast<infinirtStream_t>(stream), INFINI_PROF_LOWPREC_HIT,
                             INFINI_PROF_LAYER_DEVICE_TRACE,

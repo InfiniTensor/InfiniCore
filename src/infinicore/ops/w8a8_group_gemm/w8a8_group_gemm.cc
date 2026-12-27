@@ -9,8 +9,8 @@ void w8a8_group_gemm_(Tensor out, const Tensor &input, const Tensor &weight, con
     } else {
         INFINICORE_ASSERT_TENSORS_SAME_DEVICE(out, input, weight, input_scale, weight_scale);
     }
-    if (!trans_weight) {
-        throw std::runtime_error("w8a8_group_gemm currently supports only trans_weight=True (TN layout)");
+    if (tokens_per_experts->device().getType() != Device::Type::CPU) {
+        INFINICORE_ASSERT_TENSORS_SAME_DEVICE(out, tokens_per_experts);
     }
     if (sorted_token_ids && (*sorted_token_ids)->device().getType() != Device::Type::CPU) {
         INFINICORE_ASSERT_TENSORS_SAME_DEVICE(out, *sorted_token_ids);
@@ -43,8 +43,10 @@ void w8a8_group_gemm_(Tensor out, const Tensor &input, const Tensor &weight, con
     if (tokens_per_experts->numel() != e || weight_scale->size(0) != e) {
         throw std::runtime_error("w8a8_group_gemm expert count mismatch");
     }
-    if (weight_scale->size(1) != weight->size(1) || weight_scale->size(2) != 1 || input->size(1) != weight->size(2) || out->size(1) != weight->size(1)) {
-        throw std::runtime_error("w8a8_group_gemm TN shape mismatch");
+    const auto n = weight->size(trans_weight ? 1 : 2);
+    const auto k = weight->size(trans_weight ? 2 : 1);
+    if (weight_scale->size(1) != n || weight_scale->size(2) != 1 || input->size(1) != k || out->size(1) != n) {
+        throw std::runtime_error("w8a8_group_gemm weight layout mismatch");
     }
     if (out->size(0) != input->size(0) || input_scale->size(0) != input->size(0) || input_scale->size(1) != 1) {
         throw std::runtime_error("w8a8_group_gemm input/output scale shape mismatch");

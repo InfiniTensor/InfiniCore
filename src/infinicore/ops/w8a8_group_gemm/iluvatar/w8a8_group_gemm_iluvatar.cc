@@ -18,9 +18,6 @@ void run(Tensor out,
          std::optional<Tensor> bias,
          bool trans_weight,
          bool is_decode) {
-    if (is_decode) {
-        throw std::runtime_error("w8a8_group_gemm Iluvatar decode path is disabled because the vendor implementation reports an internal error");
-    }
     if (!adaptor::iluvatar_vendor::w8a8_group_gemm_available()) {
         throw std::runtime_error("w8a8_group_gemm requires the Iluvatar vendor extension");
     }

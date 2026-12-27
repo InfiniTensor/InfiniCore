@@ -13,14 +13,6 @@ def w8a8_group_gemm_(
     trans_weight=True,
     is_decode=False,
 ):
-    if not trans_weight:
-        raise RuntimeError(
-            "w8a8_group_gemm currently supports only trans_weight=True (TN layout)"
-        )
-    if is_decode:
-        raise RuntimeError(
-            "w8a8_group_gemm decode path is disabled: the Iluvatar vendor decode path currently reports internal error"
-        )
     _infinicore.w8a8_group_gemm_(
         out._underlying,
         input._underlying,

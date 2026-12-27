@@ -68,19 +68,39 @@ void Module::load_parameter(const std::string &name, const Tensor &param) {
     throw std::runtime_error("Parameter '" + name + "' not found in module.");
 }
 
+Parameter *Module::find_batch_parameter(const std::string &name, size_t offset) {
+    // Match collect_all_parameters's overwrite order, including dotted names:
+    // children override direct keys, and the last matching subtree wins.
+    Parameter *result = nullptr;
+    if (!parameters_.empty()) {
+        auto it = parameters_.find(name.substr(offset));
+        if (it != parameters_.end()) {
+            result = &it->second;
+        }
+    }
+    for (const auto &[prefix, child] : submodules_) {
+        const auto end = offset + prefix.size();
+        if (end != 0 && (end >= name.size() || name[end] != '.' || name.compare(offset, prefix.size(), prefix) != 0)) {
+            continue;
+        }
+        if (auto *match = child->find_batch_parameter(name, end == 0 ? 0 : end + 1)) {
+            result = match;
+        }
+    }
+    return result;
+}
+
 void Module::load_parameters_no_sync(const std::unordered_map<std::string, Tensor> &params, bool strict) {
-    auto all_params = state_dict();
     for (const auto &[name, param] : params) {
-        auto it = all_params.find(name);
-        if (it == all_params.end()) {
+        auto *existing_param = find_batch_parameter(name, 0);
+        if (!existing_param) {
             if (strict) {
                 throw std::runtime_error("Parameter '" + name + "' not found in module.");
             }
             continue;
         }
-        auto existing_param = it->second;
         try {
-            existing_param.load_no_sync(param);
+            existing_param->load_no_sync(param);
         } catch (const std::exception &e) {
             throw std::runtime_error("Error loading parameter '" + name + "'. \n" + e.what());
         }

@@ -5,8 +5,8 @@
 #include "int8_gemm_kernel.cuh"
 #endif
 #include "../cuda/per_channel_dequant_int8.cuh"
-#include "int8_gemm_nvidia.cuh"
 #include "infinirt_prof.h"
+#include "int8_gemm_nvidia.cuh"
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -102,8 +102,8 @@ __global__ void iluvatar_w8a8_sme_tcu_fused_kernel(
     // Eliminates scalar uint4 LSU fallback for non-multiple-of-16 batches (e.g., verify M = 24).
     const int m_t0 = use_sme_x ? ((raw_m0 + 16 <= M) ? raw_m0 : (M - 16)) : raw_m0;
     const int m_t1 = (MT == 2)
-        ? (use_sme_x ? ((raw_m0 + 32 <= M) ? (raw_m0 + 16) : (M - 16)) : (raw_m0 + 16))
-        : 0;
+                       ? (use_sme_x ? ((raw_m0 + 32 <= M) ? (raw_m0 + 16) : (M - 16)) : (raw_m0 + 16))
+                       : 0;
 
     // Bank-conflict-free SLB int32 indices for __ivcorex_sme_load_16x1b64_rowxfb8
     const int idx_k0 = grp * 16 + pos;
@@ -155,8 +155,7 @@ __global__ void iluvatar_w8a8_sme_tcu_fused_kernel(
                 const int c16 = lane & 3;
                 const int gm = raw_m0 + mr;
                 if (gm < M) {
-                    *reinterpret_cast<uint4 *>(&sX[wk][mr][c16 << 2]) =
-                        *reinterpret_cast<const uint4 *>(X + static_cast<size_t>(gm) * K + k0 + (c16 << 4));
+                    *reinterpret_cast<uint4 *>(&sX[wk][mr][c16 << 2]) = *reinterpret_cast<const uint4 *>(X + static_cast<size_t>(gm) * K + k0 + (c16 << 4));
                 }
             }
         }
@@ -285,7 +284,7 @@ __global__ void iluvatar_w8a8_sme_tcu_fused_kernel(
 // BI-V150 Native Fused W8A8 INT8 __dp4a + u64 (uint2) + __ldkop<2> GEMV with Fused Epilogue Dequant.
 // Eliminates INT32 intermediate workspace traffic and postSym kernel launch completely for decode M <= 16.
 // x: [M, K] row-major int8, w: [N, K] row-major int8 (col-major [K, N]), y: [M, N] row-major Tdata.
-template <int SUBWARP, int THREADS, int ROWS_PER_SW, int M_COLS, typename Tdata>
+template <int SUBWARP, int THREADS, int ROWS_PER_SW, int M_COLS, typename Tdata, int FixedK = 0, int FixedN = 0>
 __global__ void iluvatar_fused_w8a8_dp4a_kernel(
     Tdata *__restrict__ y,
     const int8_t *__restrict__ x,
@@ -294,6 +293,13 @@ __global__ void iluvatar_fused_w8a8_dp4a_kernel(
     const float *__restrict__ w_scale,
     const Tdata *__restrict__ bias,
     int M, int N, int K) {
+    if constexpr (FixedK) {
+        static_assert(M_COLS == 1 && FixedK % (SUBWARP * 8) == 0);
+        M = 1;
+        K = FixedK;
+        N = FixedN;
+        bias = nullptr;
+    }
     constexpr int NSW = THREADS / SUBWARP;
     const int sw = static_cast<int>(threadIdx.x) / SUBWARP;
     const int lane = static_cast<int>(threadIdx.x) % SUBWARP;
@@ -513,6 +519,19 @@ inline bool try_launch_iluvatar_fast_i8gemm(
     if ((reinterpret_cast<uintptr_t>(x_packed) & 7) != 0
         || (reinterpret_cast<uintptr_t>(w_packed) & 7) != 0) {
         return false;
+    }
+    if constexpr (std::is_same_v<Tdata, __nv_bfloat16>) {
+        // Keep the fused scale order. More CTAs expose parallelism for narrow outputs.
+        if (M == 1 && !bias && N == 768 && K == 4096) {
+            iluvatar_fused_w8a8_dp4a_kernel<32, 128, 1, 1, Tdata, 4096, 768>
+                <<<192, 128, 0, stream>>>(y, x_packed, x_scale, w_packed, w_scale, nullptr, M, N, K);
+            return true;
+        }
+        if (M == 1 && !bias && N == 4096 && K == 512) {
+            iluvatar_fused_w8a8_dp4a_kernel<32, 256, 2, 1, Tdata, 512, 4096>
+                <<<256, 256, 0, stream>>>(y, x_packed, x_scale, w_packed, w_scale, nullptr, M, N, K);
+            return true;
+        }
     }
     if (K <= 1024 && N >= 2048) {
         dispatch_w8a8_m_cols<16, 256, 2, Tdata>(y, x_packed, x_scale, w_packed, w_scale, bias, M, N, K, stream);
