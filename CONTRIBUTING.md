@@ -77,9 +77,17 @@ git ls-files --stage submodules
 git submodule sync --recursive
 git submodule update --init --recursive
 git submodule status --recursive
+git diff --exit-code --ignore-submodules=none -- submodules
 ```
 
-Confirm that each component entry is a gitlink, each pinned revision can be
-checked out, and the recursive submodule state is clean. For revision updates,
-also include the relevant component or integration build and test evidence in
-the pull request.
+Confirm that all three components have mode `160000` (gitlink) and check out
+at their pinned revisions. In the recursive status output, `+` indicates a
+revision mismatch, `U` a conflict, and `-` an uninitialized submodule.
+
+A leading `-` is expected for `submodules/InfiniOps/third_party/ops-transformer`
+on a fresh checkout. InfiniOps sets `update = none` for this dependency and
+fetches it by default when configuring custom Ascend kernels.
+
+The final diff checks for local changes inside the components that
+`git submodule status` can miss. For revision updates, also include the
+relevant component or integration build and test evidence in the pull request.
